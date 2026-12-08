@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
+  <title>cue</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top compact Windows HUD bar -->
+    <header id="toolbar" class="drag-handle" aria-label="Панель управления">
+      <div class="drag-pill" title="Перетащить окно" aria-label="Перетащить окно">
+        <span class="drag-dots" aria-hidden="true"></span>
+      </div>
+
+      <button class="tb-listen" id="stop-btn" type="button" title="Включить / остановить запись (Ctrl+Shift+L)">
+        <span id="live-dot" class="off" aria-hidden="true"></span>
+        <span id="listen-label">Запись</span>
+        <kbd class="kbd-chip" id="listen-kbd">Ctrl+Shift+L</kbd>
+      </button>
+
+      <div class="tb-divider" aria-hidden="true"></div>
+
+      <button class="tb-context" id="context-pill" type="button" title="Открыть или изменить шпаргалку">
+        <span class="ic"></span>
+        <span id="context-pill-label">Общий режим</span>
+      </button>
+
+      <div class="tb-divider" aria-hidden="true"></div>
+
+      <button class="tb-hide" id="hide-btn" type="button" title="Скрыть / показать панель (Ctrl+Shift+/)">
+        <span class="chev"></span>
+        <span>Скрыть</span>
+        <kbd class="kbd-chip" id="hide-kbd">Ctrl+Shift+/</kbd>
+      </button>
+
+      <button class="tb-quit" id="quit-btn" type="button" title="Выйти из Cue (Ctrl+Shift+X)" aria-label="Выйти из Cue"></button>
+    </header>
+
+    <!-- Main HUD panel -->
+    <main id="panel-wrap">
+      <div id="panel" class="glass no-drag">
+        <div id="hud-header">
+          <div id="stt-status" class="stt-status stt-loading" aria-live="polite">Загружаю GigaAM v4 CUDA…</div>
+          <button id="model-chip" class="model-chip" type="button" title="Настройки Gemini API (Ctrl+,)">
+            <span class="model-dot" aria-hidden="true"></span>
+            <span id="model-chip-label">gemini-3.5-flash-lite</span>
+          </button>
+        </div>
+
+        <div id="panel-columns">
+          <div id="panel-main">
+            <div id="messages" role="log" aria-live="polite"></div>
+
+            <!-- Action buttons with explicit hotkeys -->
+            <div id="action-row" aria-label="Быстрые действия">
+              <button class="act act-primary" data-mode="recentAudio" type="button"
+                title="Отправить распознанную речь в Gemini">
+                <span class="ic"></span>
+                <span>По звуку</span>
+                <kbd class="kbd-btn" id="assist-shortcut-hint">Ctrl+↵</kbd>
+              </button>
+              <button class="act" data-mode="leetcode" type="button"
+                title="Скриншот экрана + свежая речь из микрофона/наушников и шпаргалка">
+                <span class="ic"></span>
+                <span>С экрана</span>
+                <kbd class="kbd-btn" id="screen-shortcut-hint">Ctrl+H</kbd>
+              </button>
+              <button class="act" data-mode="recap" type="button"
+                title="Разобрать весь созвон: темы, вопросы и слабые места">
+                <span class="ic"></span>
+                <span>Разбор звонка</span>
+              </button>
+            </div>
+
+            <!-- Composer -->
+            <div id="composer">
+              <div id="input-area">
+                <div id="placeholder">Спроси текстом и нажми <kbd>Enter</kbd> — или <kbd>Ctrl</kbd><kbd>↵</kbd> по звуку</div>
+                <textarea id="input" rows="1" spellcheck="false" aria-label="Текстовый вопрос"></textarea>
+              </div>
+              <div id="composer-bottom">
+                <button id="history-btn" class="tool-btn" type="button" title="История распознанной речи">
+                  <span class="ic"></span>
+                  <span>История</span>
+                </button>
+                <button id="more-btn" class="tool-btn" type="button" title="Настройки (Ctrl+,)">
+                  <span class="ic"></span>
+                  <span>Настройки</span>
+                  <kbd class="kbd-mini" id="settings-kbd">Ctrl+,</kbd>
+                </button>
+                <div class="spacer"></div>
+                <button id="send-btn" type="button" title="Отправить вопрос (Enter)" aria-label="Отправить"></button>
+              </div>
+            </div>
+
+            <!-- Persistent hotkey legend -->
+            <footer id="hotkey-bar" aria-label="Горячие клавиши">
+              <span class="hk-item"><kbd id="hk-audio">Ctrl+↵</kbd><span>Ответ по звуку</span></span>
+              <span class="hk-item"><kbd id="hk-screen">Ctrl+H</kbd><span>Экран</span></span>
+              <span class="hk-item"><kbd id="hk-rec">Ctrl+Shift+L</kbd><span>Запись</span></span>
+              <span class="hk-item"><kbd id="hk-hide">Ctrl+Shift+/</kbd><span>Скрыть</span></span>
+              <span class="hk-item"><kbd id="hk-quit">Ctrl+Shift+X</kbd><span>Выход</span></span>
+            </footer>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Transcript history sidebar -->
+    <aside id="transcript-sidebar" class="transcript-sidebar hidden" aria-label="История речи">
+      <div class="ts-header">
+        <span class="ts-title">История речи</span>
+        <button class="ts-close-btn" id="close-sidebar-btn" type="button" title="Закрыть" aria-label="Закрыть историю">✕</button>
+      </div>
+      <div id="ts-list" class="ts-list">
+        <div class="ts-placeholder">Здесь появится распознанная речь во время записи.</div>
+      </div>
+      <div class="ts-footer">
+        <button class="ts-clear-btn" id="clear-transcript-btn" type="button" title="Очистить историю и буфер аудио">Очистить историю</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-scrim" class="hidden" role="dialog" aria-modal="true" aria-labelledby="s-title">
+    <div id="settings" class="glass">
+      <div class="s-head">
+        <div class="s-title" id="s-title">Настройки</div>
+        <button id="s-close" class="s-close" type="button">Готово</button>
+      </div>
+
+      <div class="s-tabs" role="tablist">
+        <button class="s-tab on" data-tab="keys" type="button" role="tab" aria-selected="true">Gemini API</button>
+        <button class="s-tab" data-tab="cheatsheet" type="button" role="tab" aria-selected="false">Шпаргалка</button>
+        <button class="s-tab" data-tab="audio" type="button" role="tab" aria-selected="false">Аудио CUDA</button>
+        <button class="s-tab" data-tab="style" type="button" role="tab" aria-selected="false">Стиль</button>
+      </div>
+
+      <!-- Tab: Gemini API -->
+      <div class="s-body s-tab-pane" data-pane="keys">
+        <label class="s-label" for="key-gemini">Google AI Studio API Key <span class="s-hint">хранится локально · можно задать в .env</span></label>
+        <div class="s-field">
+          <input id="key-gemini" type="password" placeholder="AIza..." autocomplete="off" spellcheck="false" />
+          <button id="toggle-key-vis" class="s-action" type="button">Показать</button>
+        </div>
+        <div class="s-note">
+          Получить ключ можно на <strong>aistudio.google.com/apikey</strong>. Cue ходит напрямую в Google Gemini API без сторонних прокси.
+        </div>
+
+        <label class="s-label" for="model-gemini">Модель Gemini <span class="s-hint">по умолчанию gemini-3.5-flash-lite</span></label>
+        <div class="s-field">
+          <input id="model-gemini" type="text" placeholder="gemini-3.5-flash-lite" autocomplete="off" spellcheck="false" />
+        </div>
+
+        <div class="s-status" id="s-status"></div>
+      </div>
+
+      <!-- Tab: Cheatsheet / Context -->
+      <div class="s-body s-tab-pane hidden" data-pane="cheatsheet">
+        <div class="s-row-between">
+          <label class="s-label" for="cheatsheet-editor" style="margin:0">Контекст / Шпаргалка</label>
+          <span class="s-meta" id="cs-meta">Общий режим (пусто)</span>
+        </div>
+        <div class="s-note">
+          Вставь сюда теорию, лабы, код или термины — Cue будет опираться на них в ответах. Если оставить пустым, работает в обычном универсальном режиме. Применяется сразу без перезапуска.
+        </div>
+        <div class="s-btn-row">
+          <button id="cs-paste-btn" class="s-action" type="button">Вставить из буфера</button>
+          <button id="cs-clear-btn" class="s-action danger" type="button">Очистить</button>
+          <div class="spacer"></div>
+          <button id="cs-save-btn" class="s-action primary" type="button">Применить</button>
+        </div>
+        <textarea id="cheatsheet-editor" rows="11" spellcheck="false" placeholder="Вставь сюда текст лаб, теорию или оставь пустым…"></textarea>
+      </div>
+
+      <!-- Tab: Audio (GigaAM CUDA) -->
+      <div class="s-body s-tab-pane hidden" data-pane="audio">
+        <div class="info-card">
+          <div class="info-card-title">GigaAM v4 RNN-T (NVIDIA CUDA FP16) + Silero VAD 6.3</div>
+          <div class="s-note">
+            Модель и запись (микрофон + системный звук) стартуют автоматически сразу при запуске Cue. На паузах 0,7 с речь полируется локально на GPU (CUDA), а при нажатии <kbd>Ctrl+↵</kbd> готовый контекст мгновенно уходит в Gemini.
+          </div>
+          <div class="info-metrics">
+            <span>Устройство: <strong>CUDA GPU</strong></span>
+            <span>VAD: <strong>Silero 6.3 ONNX</strong></span>
+            <span>Память буфера: <strong>90 с</strong></span>
+          </div>
+        </div>
+
+        <label class="s-label" for="gigaam-python">Путь к Python (необязательно) <span class="s-hint">пусто = авто .venv\Scripts\python.exe</span></label>
+        <div class="s-field">
+          <input id="gigaam-python" type="text" placeholder="Авто (.venv\Scripts\python.exe)" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+
+      <!-- Tab: Style -->
+      <div class="s-body s-tab-pane hidden" data-pane="style">
+        <label class="s-label" for="ai-rules">Дополнительные правила ответа <span class="s-hint">по желанию</span></label>
+        <textarea id="ai-rules" rows="9" spellcheck="false" maxlength="2000" placeholder="Например:&#10;- Отвечай максимально кратко, в 2–3 предложения.&#10;- Если просят код — пиши на Python."></textarea>
+        <div class="s-counter"><span id="ai-rules-count">0</span> / 2000</div>
+        <div class="s-hint-block">
+          Базовый промпт уже настроен на живую устную русскую речь без списков и канцелярита. Сюда можно добавить свои точечные пожелания.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="icons.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>

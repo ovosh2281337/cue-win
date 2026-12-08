@@ -1,0 +1,1137 @@
+/* cue renderer — Obsidian HUD state, auto-capture audio, IPC, streaming render. */
+(function () {
+  const { icon } = window.ICONS;
+  const cue = window.cue;
+  const $ = (s) => document.querySelector(s);
+  const isWindows = cue.platform === 'win32';
+  const isMac = cue.platform === 'darwin';
+
+  const HOTKEYS = isMac
+    ? {
+        audio: '⌘⏎',
+        screen: '⌘H',
+        rec: '⌘⇧L',
+        hide: '⌘⇧/',
+        settings: '⌘,',
+        quit: '⌘⇧X',
+        undo: '⌘Z'
+      }
+    : {
+        audio: 'Ctrl+↵',
+        screen: 'Ctrl+H',
+        rec: 'Ctrl+Shift+L',
+        hide: 'Ctrl+Shift+/',
+        settings: 'Ctrl+,',
+        quit: 'Ctrl+Shift+X',
+        undo: 'Ctrl+Z'
+      };
+
+  // ---- paint icons -------------------------------------------------------
+  const setIc = (selector, name, size) => {
+    const el = document.querySelector(selector);
+    if (el) el.innerHTML = icon(name, { size });
+  };
+  setIc('#context-pill .ic', 'book', 13);
+  setIc('.tb-hide .chev', 'chevron-down', 14);
+  setIc('#quit-btn', 'x', 14);
+  setIc('.act[data-mode="recentAudio"] .ic', 'mic', 14);
+  setIc('.act[data-mode="leetcode"] .ic', 'monitor', 14);
+  setIc('.act[data-mode="recap"] .ic', 'clipboard', 14);
+  setIc('#history-btn .ic', 'message-square-text', 14);
+  setIc('#more-btn .ic', 'settings', 14);
+  setIc('#send-btn', 'arrow-up', 15);
+
+  // ---- state -------------------------------------------------------------
+  let settings = null;
+  let cheatsheetState = { active: false, title: '', filePath: '', content: '' };
+  let cheatsheetDirty = false;
+  let busy = false;
+  let aiEl = null;
+  let caretEl = null;
+  let pinnedAnswerEl = null;
+  let pinRafId = 0;
+  let lastProgrammaticScrollTop = -1;
+  let responseCount = 0;
+  const MAX_RESPONSES = 20;
+
+  const messages = $('#messages');
+  const input = $('#input');
+  const placeholder = $('#placeholder');
+  const composer = $('#composer');
+
+  // ---- answer scroll pinning (pin to start of response) ------------------
+  function cancelAnswerPin() {
+    pinnedAnswerEl = null;
+    lastProgrammaticScrollTop = -1;
+    if (pinRafId) { cancelAnimationFrame(pinRafId); pinRafId = 0; }
+  }
+
+  messages.addEventListener('wheel', cancelAnswerPin, { passive: true });
+  messages.addEventListener('pointerdown', cancelAnswerPin, { passive: true });
+  messages.addEventListener('touchstart', cancelAnswerPin, { passive: true });
+  messages.addEventListener('scroll', () => {
+    if (!pinnedAnswerEl || lastProgrammaticScrollTop < 0) return;
+    if (Math.abs(messages.scrollTop - lastProgrammaticScrollTop) > 2) {
+      cancelAnswerPin();
+    }
+  }, { passive: true });
+
+  function getAnswerStartScrollTop(messagesEl, element) {
+    const mRect = messagesEl.getBoundingClientRect();
+    const eRect = element.getBoundingClientRect();
+    return Math.max(0, Math.round(messagesEl.scrollTop + (eRect.top - mRect.top) - 8));
+  }
+
+  function flushAnswerPin(releaseAfter = false) {
+    const el = pinnedAnswerEl;
+    if (!el || !el.isConnected || !messages.contains(el)) {
+      cancelAnswerPin();
+      return;
+    }
+    const targetTop = getAnswerStartScrollTop(messages, el);
+    const maxTop = Math.max(0, messages.scrollHeight - messages.clientHeight);
+    const nextTop = Math.min(targetTop, maxTop);
+    if (Math.abs(messages.scrollTop - nextTop) >= 1) {
+      messages.scrollTop = nextTop;
+    }
+    lastProgrammaticScrollTop = messages.scrollTop;
+    window.scrollTo(0, 0);
+    if (releaseAfter) {
+      pinnedAnswerEl = null;
+      lastProgrammaticScrollTop = -1;
+    }
+  }
+
+  function scheduleAnswerPin(element, releaseAfter = false) {
+    if (!element || pinnedAnswerEl !== element) return;
+    if (pinRafId) cancelAnimationFrame(pinRafId);
+    pinRafId = requestAnimationFrame(() => {
+      pinRafId = 0;
+      flushAnswerPin(releaseAfter);
+    });
+  }
+
+  function revealAnswerStart(element) {
+    if (!element) return;
+    pinnedAnswerEl = element;
+    lastProgrammaticScrollTop = messages.scrollTop;
+    scheduleAnswerPin(element, false);
+  }
+
+  // ---- markdown render ---------------------------------------------------
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  }
+
+  function renderMarkdown(text) {
+    const lines = String(text || '').split('\n');
+    let html = '', inCode = false, inList = false, buf = [];
+    const flushP = () => { if (buf.length) { html += '<p>' + inline(buf.join(' ')) + '</p>'; buf = []; } };
+    const inline = (s) => esc(s)
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    for (const raw of lines) {
+      const line = raw;
+      if (/^```/.test(line.trim())) {
+        if (!inCode) { flushP(); if (inList) { html += '</ul>'; inList = false; } html += '<pre><code>'; inCode = true; }
+        else { html += '</code></pre>'; inCode = false; }
+        continue;
+      }
+      if (inCode) { html += esc(line) + '\n'; continue; }
+      if (/^\s*[-*]\s+/.test(line)) { flushP(); if (!inList) { html += '<ul>'; inList = true; } html += '<li>' + inline(line.replace(/^\s*[-*]\s+/, '')) + '</li>'; continue; }
+      if (line.trim() === '') { flushP(); if (inList) { html += '</ul>'; inList = false; } continue; }
+      buf.push(line.trim());
+    }
+    flushP();
+    if (inList) html += '</ul>';
+    if (inCode) html += '</code></pre>';
+    return html;
+  }
+
+  function clearMessages() {
+    cancelAnswerPin();
+    messages.innerHTML = '';
+    aiEl = null;
+    caretEl = null;
+  }
+
+  function startAi(small) {
+    const helpCard = document.getElementById('hotkey-help-card');
+    if (helpCard) helpCard.remove();
+    aiEl = document.createElement('div');
+    aiEl.className = 'ai-text' + (small ? ' small' : '');
+    aiEl.dataset.raw = '';
+    caretEl = document.createElement('span');
+    caretEl.className = 'ai-caret';
+    aiEl.appendChild(caretEl);
+    messages.appendChild(aiEl);
+    revealAnswerStart(aiEl);
+  }
+
+  function appendToken(t) {
+    if (!aiEl) startAi(false);
+    aiEl.dataset.raw += t;
+    const span = document.createElement('span');
+    span.className = 'w';
+    span.textContent = t;
+    if (caretEl && caretEl.parentNode === aiEl) {
+      aiEl.insertBefore(span, caretEl);
+    } else {
+      aiEl.appendChild(span);
+    }
+    if (t && pinnedAnswerEl === aiEl) scheduleAnswerPin(aiEl, false);
+  }
+
+  function finalizeAi() {
+    if (!aiEl) return;
+    const finishedEl = aiEl;
+    const raw = finishedEl.dataset.raw || '';
+    finishedEl.innerHTML = renderMarkdown(raw);
+    aiEl = null;
+    caretEl = null;
+    if (pinnedAnswerEl === finishedEl && raw.trim()) {
+      flushAnswerPin(false);
+      scheduleAnswerPin(finishedEl, true);
+    } else if (pinnedAnswerEl === finishedEl) {
+      cancelAnswerPin();
+    }
+  }
+
+  let busyFailsafe = null;
+  function setBusy(v) {
+    busy = v;
+    const sendBtn = $('#send-btn');
+    if (sendBtn) sendBtn.classList.toggle('busy', v);
+    clearTimeout(busyFailsafe);
+    if (v) {
+      busyFailsafe = setTimeout(() => {
+        busy = false;
+        if (sendBtn) sendBtn.classList.toggle('busy', false);
+      }, 90000);
+    }
+  }
+
+  // ---- status & toast ----------------------------------------------------
+  let statusTimer = null;
+  function showStatus(message, button) {
+    let el = document.getElementById('cue-status');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'cue-status';
+      const panelMain = document.getElementById('panel-main');
+      const actionRow = document.getElementById('action-row');
+      if (panelMain && actionRow && actionRow.parentNode === panelMain) {
+        panelMain.insertBefore(el, actionRow);
+      } else if (panelMain) {
+        panelMain.appendChild(el);
+      }
+    }
+    el.textContent = message;
+    if (button) el.appendChild(button);
+    el.classList.add('show');
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => el.classList.remove('show'), button ? 30000 : 12000);
+  }
+
+  let toastTimer = null;
+  function showToast(message, ms = 2200) {
+    let el = document.getElementById('toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'toast';
+      document.getElementById('app').appendChild(el);
+    }
+    clearTimeout(toastTimer);
+    el.textContent = message;
+    el.classList.add('show');
+    toastTimer = setTimeout(() => el.classList.remove('show'), ms);
+  }
+
+  // ---- empty state: clear hotkey guide -----------------------------------
+  function showHotkeyHelp() {
+    clearMessages();
+    const card = document.createElement('div');
+    card.id = 'hotkey-help-card';
+
+    const items = [
+      [HOTKEYS.audio, 'Ответить по звуку', 'Речь из наушников + микрофона → Gemini'],
+      [HOTKEYS.screen, 'С экрана', 'Скриншот + речь, код или задача'],
+      [HOTKEYS.rec, 'Запись звука', 'Включить / поставить на паузу'],
+      [HOTKEYS.hide, 'Скрыть окно', 'Свернуть / развернуть панель'],
+      [HOTKEYS.settings, 'Настройки', 'API ключ, шпаргалка, правила'],
+      [HOTKEYS.quit, 'Выход', 'Полностью закрыть Cue']
+    ];
+
+    const gridHtml = items.map(([key, title, desc]) =>
+      `<div class="hk-row"><kbd>${esc(key)}</kbd><div class="hk-row-text"><span class="hk-row-title">${esc(title)}</span><span class="hk-row-desc">${esc(desc)}</span></div></div>`
+    ).join('');
+
+    card.innerHTML =
+      '<div class="hk-card-head">' +
+        '<span class="hk-card-title">Управление с клавиатуры</span>' +
+      '</div>' +
+      '<p class="hk-card-sub">' + (isMac ? 'GigaAM v4 MLX' : 'GigaAM v4 CUDA') + ' и запись запускаются автоматически. Модель не отвечает сама — ответ приходит только по нажатию клавиши.</p>' +
+      `<div class="hk-grid">${gridHtml}</div>`;
+
+    const hasGeminiKey = !!(settings && settings.apiKeys && settings.apiKeys.gemini && settings.apiKeys.gemini.trim());
+    if (!hasGeminiKey) {
+      const warn = document.createElement('div');
+      warn.className = 'hk-warn';
+      const txt = document.createElement('span');
+      txt.textContent = 'Не задан Gemini API ключ — вставь его в Настройки или .env';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'Указать ключ';
+      btn.addEventListener('click', () => openSettings('keys'));
+      warn.append(txt, btn);
+      card.appendChild(warn);
+    }
+
+    messages.appendChild(card);
+  }
+
+  function applyPlatformLabels() {
+    const map = {
+      '#listen-kbd': HOTKEYS.rec,
+      '#hide-kbd': HOTKEYS.hide,
+      '#assist-shortcut-hint': HOTKEYS.audio,
+      '#screen-shortcut-hint': HOTKEYS.screen,
+      '#settings-kbd': HOTKEYS.settings,
+      '#hk-audio': HOTKEYS.audio,
+      '#hk-screen': HOTKEYS.screen,
+      '#hk-rec': HOTKEYS.rec,
+      '#hk-hide': HOTKEYS.hide,
+      '#hk-quit': HOTKEYS.quit
+    };
+    for (const [sel, val] of Object.entries(map)) {
+      const el = $(sel);
+      if (el) el.textContent = val;
+    }
+    if (placeholder) {
+      placeholder.innerHTML = isMac
+        ? 'Спроси текстом и нажми <kbd>⏎</kbd> — или <kbd>⌘</kbd><kbd>⏎</kbd> по звуку'
+        : 'Спроси текстом и нажми <kbd>Enter</kbd> — или <kbd>Ctrl</kbd><kbd>⏎</kbd> по звуку';
+    }
+    const stopBtn = $('#stop-btn');
+    if (stopBtn) stopBtn.title = `Включить / остановить запись (${HOTKEYS.rec})`;
+    const hideBtn = $('#hide-btn');
+    if (hideBtn) hideBtn.title = `Скрыть / показать панель (${HOTKEYS.hide})`;
+    const quitBtn = $('#quit-btn');
+    if (quitBtn) quitBtn.title = `Выйти из Cue (${HOTKEYS.quit})`;
+    const moreBtn = $('#more-btn');
+    if (moreBtn) moreBtn.title = `Настройки (${HOTKEYS.settings})`;
+    const sendBtn = $('#send-btn');
+    if (sendBtn) sendBtn.title = `Отправить текстом (Enter) · По звуку (${HOTKEYS.audio})`;
+  }
+
+  function updateContextBadge() {
+    const pill = $('#context-pill');
+    const pillLabel = $('#context-pill-label');
+    const csMeta = $('#cs-meta');
+    if (cheatsheetState && cheatsheetState.active) {
+      if (pill) {
+        pill.classList.add('active');
+        pill.title = 'Шпаргалка активна: ' + (cheatsheetState.title || cheatsheetState.filePath) + ' (нажми, чтобы изменить)';
+      }
+      if (pillLabel) pillLabel.textContent = cheatsheetState.title || 'Шпаргалка';
+      if (csMeta) {
+        csMeta.textContent = `Активна (${cheatsheetState.content.length} симв.)`;
+        csMeta.classList.add('active');
+      }
+    } else {
+      if (pill) {
+        pill.classList.remove('active');
+        pill.title = 'Шпаргалка не выбрана — общий режим (нажми, чтобы вставить текст)';
+      }
+      if (pillLabel) pillLabel.textContent = 'Общий режим';
+      if (csMeta) {
+        csMeta.textContent = 'Общий режим (пусто)';
+        csMeta.classList.remove('active');
+      }
+    }
+  }
+
+  function updateModelBadge() {
+    const chip = $('#model-chip');
+    const label = $('#model-chip-label');
+    if (!settings) return;
+    const model = (settings.models && settings.models.gemini && settings.models.gemini.fast) || 'gemini-3.5-flash-lite';
+    const hasKey = !!(settings.apiKeys && settings.apiKeys.gemini && settings.apiKeys.gemini.trim());
+    if (label) label.textContent = hasKey ? model : `${model} · нет ключа`;
+    if (chip) chip.classList.toggle('missing-key', !hasKey);
+  }
+
+  // ---- actions & composer ------------------------------------------------
+  function runMode(mode, text) {
+    if (busy) return;
+    if (mode === 'assist' && settings?.sttProvider === 'gigaam') mode = 'recentAudio';
+    setBusy(true);
+    cue.ask({ mode, text: text || '' });
+  }
+
+  document.querySelectorAll('.act').forEach((btn) => {
+    btn.addEventListener('click', () => runMode(btn.dataset.mode, ''));
+  });
+
+  function syncPlaceholder() {
+    if (!placeholder || !input) return;
+    placeholder.classList.toggle('hidden', input.value.length > 0 || document.activeElement === input);
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+  }
+
+  function updateSendButtonState() {
+    const sendBtn = $('#send-btn');
+    if (!sendBtn || !input) return;
+    const hasText = input.value.trim().length > 0;
+    sendBtn.classList.toggle('has-text', hasText);
+  }
+
+  function send() {
+    const text = (input.value || '').trim();
+    if (!text) {
+      runMode('recentAudio', '');
+      return;
+    }
+    input.value = '';
+    syncPlaceholder();
+    updateSendButtonState();
+    runMode('ask', text);
+  }
+
+  $('#send-btn').addEventListener('click', send);
+  input.addEventListener('input', () => {
+    syncPlaceholder();
+    updateSendButtonState();
+  });
+  input.addEventListener('focus', () => {
+    composer.classList.add('focused');
+    if (placeholder) placeholder.classList.add('hidden');
+  });
+  input.addEventListener('blur', () => {
+    composer.classList.remove('focused');
+    syncPlaceholder();
+  });
+  $('#input-area').addEventListener('click', () => input.focus());
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && input.value.trim()) {
+      e.preventDefault();
+      input.value = '';
+      syncPlaceholder();
+      updateSendButtonState();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      send();
+      return;
+    }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && !e.repeat && e.isTrusted) {
+      e.preventDefault();
+      runMode('recentAudio', '');
+    }
+  });
+
+  // ---- top toolbar controls ----------------------------------------------
+  function toggleHide() {
+    const collapsed = $('#panel').classList.toggle('collapsed');
+    $('#hide-btn').classList.toggle('collapsed', collapsed);
+  }
+  $('#hide-btn').addEventListener('click', toggleHide);
+  cue.on('hide:toggle', toggleHide);
+
+  $('#quit-btn').addEventListener('click', () => cue.quit());
+  $('#context-pill').addEventListener('click', () => openSettings('cheatsheet'));
+  $('#model-chip').addEventListener('click', () => openSettings('keys'));
+
+  async function toggleListening() {
+    const turningOn = !$('#stop-btn').classList.contains('active');
+    if (turningOn) {
+      try { await startSystemAudio(); } catch (_) {}
+    }
+    const active = await cue.captureToggle();
+    if (turningOn && !active) stopSystemAudio();
+  }
+
+  async function autoStartCapture() {
+    if ($('#stop-btn').classList.contains('active')) return;
+    try { await startSystemAudio(); } catch (_) {}
+    const active = await cue.captureStart();
+    if (!active) stopSystemAudio();
+  }
+
+  window.__cueToggleListening = toggleListening;
+  window.__cueAutoStartCapture = autoStartCapture;
+
+  $('#stop-btn').addEventListener('click', toggleListening);
+  cue.on('listening:toggle', toggleListening);
+
+  // ---- capture: mic (AudioWorklet) ---------------------------------------
+  let audioCtx = null, micStream = null, micWorklet = null;
+  async function startMic() {
+    if (micStream) return;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          sampleRate: 16000
+        }
+      });
+      const [track] = micStream.getAudioTracks();
+      if (!track) {
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+        showStatus('Не найден рабочий микрофон. Проверь системные настройки звука.');
+        return;
+      }
+      cue.log('mic stream started: track=' + (track.label || 'default') + ' muted=' + track.muted);
+      audioCtx = new AudioContext({ sampleRate: 16000 });
+
+      try {
+        await audioCtx.audioWorklet.addModule('audio-worklet-processor.js');
+        const source = audioCtx.createMediaStreamSource(micStream);
+        micWorklet = new AudioWorkletNode(audioCtx, 'cue-audio-processor');
+        micWorklet.port.onmessage = (e) => {
+          if (e.data?.type === 'flushed') { audioPartFlushed(e.data.id, 'you'); return; }
+          cue.micPcm(e.data);
+        };
+        source.connect(micWorklet);
+      } catch (workletErr) {
+        cue.log('AudioWorklet failed, using ScriptProcessor: ' + workletErr.message);
+        const micNode = audioCtx.createMediaStreamSource(micStream);
+        const micProc = audioCtx.createScriptProcessor(512, 1, 1);
+        const sink = audioCtx.createGain();
+        sink.gain.value = 0;
+        micNode.connect(micProc);
+        micProc.connect(sink);
+        sink.connect(audioCtx.destination);
+        micProc.onaudioprocess = (e) => {
+          const f = e.inputBuffer.getChannelData(0);
+          const out = new Int16Array(f.length);
+          for (let i = 0; i < f.length; i++) {
+            const s = Math.max(-1, Math.min(1, f[i]));
+            out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+          }
+          cue.micPcm(out.buffer);
+        };
+        micWorklet = { _legacy: true, proc: micProc, node: micNode, sink };
+      }
+    } catch (err) {
+      const name = err && err.name;
+      cue.log('mic error: ' + name + ' — ' + (err && err.message));
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        showStatus('Микрофон не найден. Подключи микрофон и нажми Запись.');
+      } else if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+        showMicPermissionBanner();
+      } else {
+        showStatus(isMac
+          ? 'Не удалось запустить микрофон. Проверь разрешения macOS.'
+          : 'Не удалось запустить микрофон. Проверь доступ к микрофону в Параметрах Windows.');
+      }
+    }
+  }
+
+  function stopMic() {
+    if (micWorklet) {
+      if (micWorklet._legacy) {
+        micWorklet.proc.disconnect();
+        micWorklet.proc.onaudioprocess = null;
+        micWorklet.node.disconnect();
+        micWorklet.sink.disconnect();
+      } else {
+        micWorklet.disconnect();
+      }
+      micWorklet = null;
+    }
+    if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+    if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+  }
+
+  // ---- capture: system/meeting audio (getDisplayMedia loopback) ----------
+  let sysStream = null, sysCtx = null, sysWorklet = null, sysStarting = false;
+  async function startSystemAudio() {
+    if (sysStream || sysStarting) return;
+    sysStarting = true;
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      cue.log('system audio unavailable: getDisplayMedia not supported');
+      sysStarting = false;
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+
+      stream.getVideoTracks().forEach((t) => t.stop());
+      const tracks = stream.getAudioTracks();
+      if (!tracks.length) {
+        cue.log('system audio: no loopback track on this platform');
+        stream.getTracks().forEach((t) => t.stop());
+        showStatus(isMac
+          ? 'Системный звук (наушники) не захвачен — проверь macOS 14.4+ и «Запись экрана». Микрофон работает.'
+          : 'Системный звук не обнаружен — проверь аудиоустройство.');
+        return;
+      }
+      sysStream = stream;
+      sysCtx = new AudioContext({ sampleRate: 16000 });
+
+      try {
+        await sysCtx.audioWorklet.addModule('audio-worklet-processor.js');
+        const source = sysCtx.createMediaStreamSource(new MediaStream(tracks));
+        sysWorklet = new AudioWorkletNode(sysCtx, 'cue-audio-processor');
+        sysWorklet.port.onmessage = (e) => {
+          if (e.data?.type === 'flushed') { audioPartFlushed(e.data.id, 'them'); return; }
+          cue.systemPcm(e.data);
+        };
+        source.connect(sysWorklet);
+      } catch (workletErr) {
+        cue.log('system audio AudioWorklet failed, using ScriptProcessor: ' + workletErr.message);
+        const sysNode = sysCtx.createMediaStreamSource(new MediaStream(tracks));
+        const sysProc = sysCtx.createScriptProcessor(512, 1, 1);
+        const sink = sysCtx.createGain();
+        sink.gain.value = 0;
+        sysNode.connect(sysProc);
+        sysProc.connect(sink);
+        sink.connect(sysCtx.destination);
+        sysProc.onaudioprocess = (e) => {
+          const f = e.inputBuffer.getChannelData(0);
+          const out = new Int16Array(f.length);
+          for (let i = 0; i < f.length; i++) {
+            const s = Math.max(-1, Math.min(1, f[i]));
+            out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+          }
+          cue.systemPcm(out.buffer);
+        };
+        sysWorklet = { _legacy: true, proc: sysProc, node: sysNode, sink };
+      }
+    } catch (err) {
+      cue.log('system audio error: ' + (err && err.message ? err.message : String(err)));
+      showStatus(isMac
+        ? 'Системный звук недоступен: разреши «Запись экрана» в Настройках macOS и перезапусти Cue.'
+        : 'Системный звук недоступен: проверь устройство воспроизведения Windows.');
+    } finally {
+      sysStarting = false;
+    }
+  }
+
+  function stopSystemAudio() {
+    if (sysWorklet) {
+      if (sysWorklet._legacy) {
+        sysWorklet.proc.disconnect();
+        sysWorklet.proc.onaudioprocess = null;
+        sysWorklet.node.disconnect();
+        sysWorklet.sink.disconnect();
+      } else {
+        sysWorklet.disconnect();
+      }
+      sysWorklet = null;
+    }
+    if (sysCtx) { sysCtx.close().catch(() => {}); sysCtx = null; }
+    if (sysStream) { sysStream.getTracks().forEach((t) => t.stop()); sysStream = null; }
+  }
+
+  const audioFlushParts = new Map();
+  function audioPartFlushed(id, channel) {
+    const parts = audioFlushParts.get(id);
+    if (!parts) return;
+    parts.delete(channel);
+    if (!parts.size) { audioFlushParts.delete(id); cue.audioFlushed(id); }
+  }
+  cue.on('audio:flush', ({ id }) => {
+    const worklets = [['them', sysWorklet], ['you', micWorklet]].filter(([, node]) => node && !node._legacy);
+    if (!worklets.length) { cue.audioFlushed(id); return; }
+    audioFlushParts.set(id, new Set(worklets.map(([channel]) => channel)));
+    setTimeout(() => audioFlushParts.delete(id), 1600);
+    for (const [, node] of worklets) node.port.postMessage({ type: 'flush', id });
+  });
+
+  // ---- live indicator & STT status ---------------------------------------
+  let sttState = 'loading';
+  function setLiveDotState(dotState) {
+    const dot = document.getElementById('live-dot');
+    const listenLabel = document.getElementById('listen-label');
+    if (dot) {
+      dot.classList.remove('off', 'idle', 'speaking', 'transcribing');
+      dot.classList.add(dotState);
+    }
+    if (listenLabel) {
+      const texts = {
+        off: 'Запись выкл',
+        idle: 'Слушаю',
+        speaking: 'Речь…',
+        transcribing: 'GigaAM…'
+      };
+      listenLabel.textContent = texts[dotState] || 'Слушаю';
+    }
+  }
+
+  function updateSttLabel(text, stateClass) {
+    const label = document.getElementById('stt-status');
+    if (!label) return;
+    label.textContent = text;
+    label.className = 'stt-status stt-' + stateClass;
+  }
+
+  // ---- transcript history sidebar ----------------------------------------
+  let sidebarOpen = false;
+  const tsLastRow = { you: null, them: null };
+  const tsRowTimer = { you: null, them: null };
+  const TS_SENTENCE_GAP_MS = 10000;
+
+  function showSidebar() {
+    const sidebar = document.getElementById('transcript-sidebar');
+    const historyBtn = document.getElementById('history-btn');
+    const panelWrap = document.getElementById('panel-wrap');
+    if (sidebar) sidebar.classList.remove('hidden');
+    if (historyBtn) historyBtn.classList.add('active');
+    if (panelWrap) panelWrap.classList.add('sidebar-open');
+    sidebarOpen = true;
+    const list = document.getElementById('ts-list');
+    if (list) requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
+  }
+
+  function hideSidebar() {
+    const sidebar = document.getElementById('transcript-sidebar');
+    const historyBtn = document.getElementById('history-btn');
+    const panelWrap = document.getElementById('panel-wrap');
+    if (sidebar) sidebar.classList.add('hidden');
+    if (historyBtn) historyBtn.classList.remove('active');
+    if (panelWrap) panelWrap.classList.remove('sidebar-open');
+    sidebarOpen = false;
+  }
+
+  const historyBtn = document.getElementById('history-btn');
+  if (historyBtn) historyBtn.addEventListener('click', () => (sidebarOpen ? hideSidebar() : showSidebar()));
+  const closeSidebarBtn = document.getElementById('close-sidebar-btn');
+  if (closeSidebarBtn) closeSidebarBtn.addEventListener('click', hideSidebar);
+
+  function appendTranscriptHistoryTurn(channel, text) {
+    const list = document.getElementById('ts-list');
+    if (!list) return;
+    const ph = list.querySelector('.ts-placeholder');
+    if (ph) ph.remove();
+
+    const existingRow = tsLastRow[channel];
+    if (existingRow && existingRow.isConnected) {
+      const txt = existingRow.querySelector('.ts-text');
+      if (txt) txt.textContent = txt.textContent ? txt.textContent + ' ' + text : text;
+    } else {
+      const row = document.createElement('div');
+      row.className = 'ts-turn ts-' + channel;
+      const chLabel = document.createElement('span');
+      chLabel.className = 'ts-channel';
+      chLabel.textContent = channel === 'them' ? 'Собеседник' : 'Я';
+      const txt = document.createElement('span');
+      txt.className = 'ts-text';
+      txt.textContent = text;
+      row.append(chLabel, txt);
+      list.appendChild(row);
+      tsLastRow[channel] = row;
+    }
+
+    clearTimeout(tsRowTimer[channel]);
+    tsRowTimer[channel] = setTimeout(() => { tsLastRow[channel] = null; }, TS_SENTENCE_GAP_MS);
+    const other = channel === 'you' ? 'them' : 'you';
+    clearTimeout(tsRowTimer[other]);
+    tsLastRow[other] = null;
+    list.scrollTop = list.scrollHeight;
+  }
+
+  function clearTranscriptSidebar() {
+    const list = document.getElementById('ts-list');
+    if (list) list.innerHTML = '<div class="ts-placeholder">Здесь появится распознанная речь во время записи.</div>';
+    tsLastRow.you = null;
+    tsLastRow.them = null;
+    clearTimeout(tsRowTimer.you);
+    clearTimeout(tsRowTimer.them);
+  }
+
+  const clearTranscriptBtn = document.getElementById('clear-transcript-btn');
+  if (clearTranscriptBtn) {
+    clearTranscriptBtn.addEventListener('click', async () => {
+      await cue.clearTranscript();
+      clearTranscriptSidebar();
+      showHotkeyHelp();
+      showToast('История и буфер речи очищены', 2000);
+    });
+  }
+
+  // ---- events from main --------------------------------------------------
+  cue.on('capture:state', ({ active }) => {
+    setLiveDotState(active ? 'idle' : 'off');
+    $('#stop-btn').classList.toggle('active', active);
+    composer.classList.toggle('listening', active);
+    if (historyBtn) historyBtn.classList.toggle('listening', active);
+    if (active) {
+      startMic();
+    } else {
+      stopMic();
+      stopSystemAudio();
+      sttState = 'disconnected';
+      updateSttLabel(`Запись на паузе · ${HOTKEYS.rec}`, 'disconnected');
+    }
+  });
+
+  const engineLabel = isMac ? 'GigaAM v4 MLX' : 'GigaAM v4 CUDA';
+
+  cue.on('stt:status', ({ status, message }) => {
+    cue.log(`[stt] ${status} ${message || ''}`);
+    if (status === 'loading') {
+      sttState = 'loading';
+      $('#stop-btn').classList.add('active');
+      setLiveDotState('transcribing');
+      updateSttLabel(message || `Загружаю ${engineLabel}…`, 'loading');
+      return;
+    }
+    if (status === 'ready') {
+      sttState = 'local';
+      setLiveDotState('idle');
+      updateSttLabel(`${engineLabel} готов · ${HOTKEYS.audio} для ответа`, 'local');
+      return;
+    }
+    if (status === 'transcribing') {
+      sttState = 'loading';
+      setLiveDotState('transcribing');
+      updateSttLabel(`Распознаю речь (${engineLabel})…`, 'loading');
+      return;
+    }
+    if (status === 'stopping') {
+      sttState = 'stopping';
+      setLiveDotState('transcribing');
+      updateSttLabel('Останавливаю модель…', 'stopping');
+      return;
+    }
+    if (status === 'off' || status === 'error') {
+      sttState = status === 'error' ? 'error' : 'disconnected';
+      $('#stop-btn').classList.remove('active');
+      setLiveDotState('off');
+      updateSttLabel(status === 'error' ? `Ошибка ${engineLabel}` : `Запись выкл · ${HOTKEYS.rec}`, sttState);
+    }
+  });
+
+  cue.on('vad:state', ({ speaking }) => {
+    if (sttState === 'loading' || sttState === 'stopping') return;
+    setLiveDotState(speaking ? 'speaking' : 'idle');
+  });
+
+  cue.on('llm:start', ({ userBubble, small, source }) => {
+    const helpCard = document.getElementById('hotkey-help-card');
+    if (helpCard) helpCard.remove();
+
+    responseCount = messages.querySelectorAll('.response-group').length + 1;
+    if (responseCount > MAX_RESPONSES) {
+      const oldest = messages.querySelector('.response-group');
+      if (oldest) oldest.remove();
+      responseCount = MAX_RESPONSES;
+    }
+
+    const group = document.createElement('div');
+    group.className = 'response-group';
+    const sep = document.createElement('div');
+    sep.className = 'response-sep';
+    sep.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    group.appendChild(sep);
+
+    if (userBubble) {
+      const b = document.createElement('div');
+      b.className = 'user-bubble';
+      b.textContent = source === 'recent-audio' ? 'Распознано и отправлено:\n' + userBubble : userBubble;
+      group.appendChild(b);
+    }
+
+    aiEl = document.createElement('div');
+    aiEl.className = 'ai-text' + (small ? ' small' : '');
+    aiEl.dataset.raw = '';
+    caretEl = document.createElement('span');
+    caretEl.className = 'ai-caret';
+    aiEl.appendChild(caretEl);
+    group.appendChild(aiEl);
+    messages.appendChild(group);
+    revealAnswerStart(aiEl);
+    setBusy(true);
+  });
+
+  cue.on('llm:token', ({ text }) => appendToken(text));
+  cue.on('llm:done', () => { finalizeAi(); setBusy(false); });
+  cue.on('llm:error', ({ message }) => {
+    if (!aiEl) startAi(true);
+    aiEl.dataset.raw = 'Ошибка: ' + message;
+    finalizeAi();
+    setBusy(false);
+    showStatus(message);
+  });
+
+  cue.on('transcript', ({ channel, text }) => {
+    if (!text || text.trim().length < 2 || /^[?!.,;:\-…]+$/.test(text.trim())) return;
+    appendTranscriptHistoryTurn(channel, text.trim());
+  });
+
+  cue.on('status', ({ message }) => {
+    cue.log('[status] ' + message);
+    showStatus(message);
+  });
+
+  // ---- microphone permission banner --------------------------------------
+  function showMicPermissionBanner() {
+    let banner = document.getElementById('mic-perm-banner');
+    if (banner) { banner.classList.add('show'); return; }
+    banner = document.createElement('div');
+    banner.id = 'mic-perm-banner';
+    banner.className = 'show';
+    banner.innerHTML =
+      '<div class="mic-perm-text">' +
+        '<strong>Нужен доступ к микрофону</strong><br>' +
+        (isMac
+          ? 'Разреши микрофон для Cue / Terminal в Системных настройках macOS и нажми «Запись».'
+          : 'Разреши доступ к микрофону в Параметрах конфиденциальности Windows и нажми «Запись».') +
+      '</div>' +
+      '<div class="mic-perm-actions"></div>';
+    const actions = banner.querySelector('.mic-perm-actions');
+    if (isMac) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.textContent = 'Открыть Настройки';
+      openBtn.addEventListener('click', () => cue.openPane('x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'));
+      actions.appendChild(openBtn);
+    }
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.textContent = 'Скрыть';
+    dismissBtn.className = 'dismiss';
+    dismissBtn.addEventListener('click', () => banner.classList.remove('show'));
+    actions.appendChild(dismissBtn);
+    const panelMain = document.getElementById('panel-main');
+    const actionRow = document.getElementById('action-row');
+    if (panelMain && actionRow) panelMain.insertBefore(banner, actionRow);
+  }
+
+  // ---- settings & live cheatsheet ----------------------------------------
+  const scrim = $('#settings-scrim');
+
+  function activateSettingsTab(tabName) {
+    document.querySelectorAll('.s-tab').forEach((t) => {
+      const on = t.dataset.tab === tabName;
+      t.classList.toggle('on', on);
+      t.setAttribute('aria-selected', String(on));
+    });
+    document.querySelectorAll('.s-tab-pane').forEach((p) => {
+      p.classList.toggle('hidden', p.dataset.pane !== tabName);
+    });
+  }
+
+  function updateAiRulesCounter() {
+    const el = $('#ai-rules');
+    const counter = $('#ai-rules-count');
+    if (!el || !counter) return;
+    const n = el.value.length;
+    counter.textContent = String(n);
+    counter.classList.toggle('over', n >= 2000);
+    counter.parentElement.classList.toggle('s-counter-warn', n >= 1900);
+  }
+  const aiRulesEl = $('#ai-rules');
+  if (aiRulesEl) aiRulesEl.addEventListener('input', updateAiRulesCounter);
+
+  const cheatsheetEditor = $('#cheatsheet-editor');
+  if (cheatsheetEditor) {
+    cheatsheetEditor.addEventListener('input', () => { cheatsheetDirty = true; });
+  }
+
+  async function refreshCheatsheetState() {
+    cheatsheetState = await cue.cheatsheetGet();
+    if (cheatsheetEditor) {
+      cheatsheetEditor.value = cheatsheetState.content || '';
+      cheatsheetDirty = false;
+    }
+    updateContextBadge();
+  }
+
+  async function applyLiveCheatsheet(textOverride) {
+    const nextText = typeof textOverride === 'string'
+      ? textOverride
+      : (cheatsheetEditor ? cheatsheetEditor.value : '');
+    cheatsheetState = await cue.cheatsheetSet(nextText);
+    cheatsheetDirty = false;
+    if (cheatsheetEditor && typeof textOverride === 'string') {
+      cheatsheetEditor.value = nextText;
+    }
+    updateContextBadge();
+  }
+
+  function fillSettings() {
+    if (!settings) return;
+    $('#key-gemini').value = (settings.apiKeys && settings.apiKeys.gemini) || '';
+    const m = (settings.models && settings.models.gemini) || { fast: 'gemini-3.5-flash-lite' };
+    $('#model-gemini').value = m.fast || 'gemini-3.5-flash-lite';
+    $('#gigaam-python').value = (settings.localGigaam && settings.localGigaam.pythonPath) || '';
+    $('#ai-rules').value = settings.aiRules || '';
+    updateAiRulesCounter();
+    const hasKey = !!$('#key-gemini').value.trim();
+    $('#s-status').textContent = hasKey
+      ? `Готово · Gemini (${$('#model-gemini').value || 'gemini-3.5-flash-lite'})`
+      : 'Укажи Gemini API ключ из aistudio.google.com/apikey';
+  }
+
+  async function saveSettings() {
+    if (!settings) return true;
+    const geminiKey = $('#key-gemini').value.trim();
+    const geminiModel = $('#model-gemini').value.trim() || 'gemini-3.5-flash-lite';
+    const pyPath = $('#gigaam-python').value.trim();
+    const aiRules = $('#ai-rules').value.trim();
+
+    settings.provider = 'gemini';
+    settings.sttProvider = 'gigaam';
+    settings.apiKeys = { ...(settings.apiKeys || {}), gemini: geminiKey };
+    settings.models = { ...(settings.models || {}), gemini: { fast: geminiModel, smart: geminiModel } };
+    settings.localGigaam = { ...(settings.localGigaam || {}), pythonPath: pyPath };
+    settings.aiRules = aiRules;
+
+    settings = await cue.settingsSet(settings);
+    if (cheatsheetDirty) await applyLiveCheatsheet();
+    updateModelBadge();
+    if (!document.querySelector('#messages .response-group')) showHotkeyHelp();
+    fillSettings();
+    return true;
+  }
+
+  async function openSettings(tabName = 'keys') {
+    fillSettings();
+    await refreshCheatsheetState();
+    activateSettingsTab(tabName);
+    scrim.classList.remove('hidden');
+    setIgnore(false);
+  }
+
+  async function closeSettings() {
+    await saveSettings();
+    scrim.classList.add('hidden');
+  }
+
+  $('#more-btn').addEventListener('click', () => { void openSettings('keys'); });
+  $('#s-close').addEventListener('click', () => { void closeSettings(); });
+  scrim.addEventListener('click', (e) => { if (e.target === scrim) void closeSettings(); });
+
+  document.querySelectorAll('.s-tab').forEach((tab) => {
+    tab.addEventListener('click', async () => {
+      if (tab.classList.contains('on')) return;
+      await saveSettings();
+      activateSettingsTab(tab.dataset.tab);
+    });
+  });
+
+  const toggleKeyBtn = $('#toggle-key-vis');
+  if (toggleKeyBtn) {
+    toggleKeyBtn.addEventListener('click', () => {
+      const inp = $('#key-gemini');
+      const hidden = inp.type === 'password';
+      inp.type = hidden ? 'text' : 'password';
+      toggleKeyBtn.textContent = hidden ? 'Скрыть' : 'Показать';
+    });
+  }
+
+  const csPasteBtn = $('#cs-paste-btn');
+  if (csPasteBtn) {
+    csPasteBtn.addEventListener('click', async () => {
+      try {
+        const clip = await navigator.clipboard.readText();
+        await applyLiveCheatsheet(clip);
+        showToast(cheatsheetState.active ? 'Шпаргалка вставлена из буфера' : 'Буфер пуст', 2000);
+      } catch (e) {
+        showStatus('Не удалось прочитать буфер обмена: ' + (e && e.message ? e.message : e));
+      }
+    });
+  }
+
+  const csClearBtn = $('#cs-clear-btn');
+  if (csClearBtn) {
+    csClearBtn.addEventListener('click', async () => {
+      await applyLiveCheatsheet('');
+      showToast('Шпаргалка очищена (общий режим)', 2000);
+    });
+  }
+
+  const csSaveBtn = $('#cs-save-btn');
+  if (csSaveBtn) {
+    csSaveBtn.addEventListener('click', async () => {
+      await applyLiveCheatsheet();
+      showToast(cheatsheetState.active ? 'Шпаргалка применена' : 'Общий режим включён', 2000);
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !scrim.classList.contains('hidden')) {
+      e.preventDefault();
+      void closeSettings();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+      e.preventDefault();
+      if (scrim.classList.contains('hidden')) void openSettings('keys');
+      else void closeSettings();
+    }
+  });
+
+  // ---- click-through & dragging ------------------------------------------
+  let ignoring = null;
+  let dragging = false;
+  function setIgnore(v) { if (v !== ignoring) { ignoring = v; cue.setIgnoreMouse(v); } }
+  document.addEventListener('mousemove', (e) => {
+    if (dragging) { setIgnore(false); return; }
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const overUI = !!(el && el.closest && el.closest('#toolbar, #panel-wrap, #transcript-sidebar, #settings-scrim'));
+    setIgnore(!overUI);
+  });
+  setIgnore(true);
+
+  const dragHandle = document.querySelector('.drag-pill');
+  if (dragHandle) {
+    dragHandle.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      dragging = true;
+      setIgnore(false);
+      dragHandle.setPointerCapture(event.pointerId);
+      cue.dragWindow({ action: 'start', x: event.screenX, y: event.screenY });
+      event.preventDefault();
+    });
+    dragHandle.addEventListener('pointermove', (event) => {
+      if (dragging) cue.dragWindow({ action: 'move', x: event.screenX, y: event.screenY });
+    });
+    const endWindowDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      cue.dragWindow({ action: 'end' });
+    };
+    dragHandle.addEventListener('pointerup', endWindowDrag);
+    dragHandle.addEventListener('pointercancel', endWindowDrag);
+    dragHandle.addEventListener('lostpointercapture', endWindowDrag);
+    window.addEventListener('blur', endWindowDrag);
+  }
+
+  // ---- boot: auto-load GigaAM + auto-start recording ----------------------
+  (async function boot() {
+    settings = await cue.settingsGet();
+    cheatsheetState = await cue.cheatsheetGet();
+
+    applyPlatformLabels();
+    updateContextBadge();
+    updateModelBadge();
+    showHotkeyHelp();
+    syncPlaceholder();
+    updateSendButtonState();
+
+    const st = await cue.captureState();
+    setLiveDotState(st.active ? 'idle' : 'loading');
+    $('#stop-btn').classList.toggle('active', st.active);
+
+    if (!st.active) {
+      updateSttLabel(`Запускаю запись и ${engineLabel}…`, 'loading');
+      cue.notifyAutoCaptureReady();
+    } else {
+      updateSttLabel(`${engineLabel} готов · ${HOTKEYS.audio} для ответа`, 'local');
+    }
+  })();
+})();

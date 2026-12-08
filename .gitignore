@@ -1,0 +1,20 @@
+# Python & model caches
+.venv/
+__pycache__/
+*.pyc
+
+# Node / Electron dependencies
+node_modules/
+app/node_modules/
+app/package-lock.json
+
+# Secrets & live session state
+.env
+cheatsheets/_live.md
+cheatsheets/_launch.md
+cue-data.json
+
+# Windows / OS metadata & logs
+Thumbs.db
+.DS_Store
+*.log
