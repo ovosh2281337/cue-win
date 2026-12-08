@@ -31,6 +31,19 @@ const transcript = []; // { channel, text, ts } — capped at MAX_TRANSCRIPT_TUR
 const MAX_TRANSCRIPT_TURNS = 200;
 const recentAudioHistory = [];
 const MAX_RECENT_AUDIO_TURNS = 12; // 6 question/answer pairs in session memory
+const MAX_REQUEST_LOG_ENTRIES = 10;
+const recentOutgoingRequests = [];
+
+function recordOutgoingRequest(entry) {
+  try {
+    recentOutgoingRequests.push({ ts: new Date().toISOString(), ...entry });
+    while (recentOutgoingRequests.length > MAX_REQUEST_LOG_ENTRIES) {
+      recentOutgoingRequests.shift();
+    }
+    const logPath = path.join(app.getPath('userData'), 'last-llm-requests.json');
+    void fs.promises.writeFile(logPath, JSON.stringify(recentOutgoingRequests, null, 2)).catch(() => {});
+  } catch (_) {}
+}
 
 const audioFlushWaiters = new Map();
 let audioFlushId = 0;
@@ -486,6 +499,18 @@ async function streamQuestionCard({
     ? cardCtx.turns
     : (useConversationHistory ? recentAudioHistory : []);
   const turnsList = [...baseTurns, { role: 'user', text: built }];
+  recordOutgoingRequest({
+    kind: 'stream',
+    provider: llm.provider,
+    model: llm.model,
+    mode,
+    cardId,
+    isAuto: !!isAuto,
+    isFollowup: !!isFollowup,
+    hasImage: !!imageDataUrl,
+    transcriptTurns: transcript.length,
+    turns: turnsList.map((t) => ({ role: t.role, text: String(t.text || '').slice(0, 6000) })),
+  });
   const tLlmStart = Date.now();
   let firstTokenRecorded = false;
 
@@ -646,6 +671,16 @@ async function handleAutoTurn(ev) {
 
   const stProbPct = Math.round((ev.smartTurnProb || 0) * 100);
   send('status', { message: `Smart Turn (${ev.smartTurnMs || 0} мс, ${stProbPct}%) · Decisions…` });
+
+  recordOutgoingRequest({
+    kind: 'decide',
+    provider: llm.provider,
+    model: llm.model,
+    channel: ev.channel || 'them',
+    utterance: text,
+    recentTurns: transcript.slice(-8),
+    activeTopic,
+  });
 
   let decision;
   try {

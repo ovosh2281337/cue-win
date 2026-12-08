@@ -8,21 +8,54 @@ function formatTranscript(turns, limit) {
   return recent.map((t) => (t.channel === 'them' ? 'Them: ' : 'You: ') + t.text).join('\n');
 }
 
+function extractCurrentChannelUtterances(currentText) {
+  const text = String(currentText || '').trim();
+  if (!text) return [];
+  const parts = [];
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const youMatch = /Я\s*\(микрофон\):\s*\n?([\s\S]*?)(?=\n+Собеседник\s*\(наушники\):|$)/i.exec(text);
+  const themMatch = /Собеседник\s*\(наушники\):\s*\n?([\s\S]*?)(?=\n+Акустические варианты английских терминов:|$)/i.exec(text);
+  if (youMatch && youMatch[1]) {
+    const y = norm(youMatch[1]);
+    if (y && y !== '(тишина)') parts.push(y);
+  }
+  if (themMatch && themMatch[1]) {
+    const th = norm(themMatch[1]);
+    if (th && th !== '(тишина)') parts.push(th);
+  }
+  if (!parts.length) {
+    const single = norm(text);
+    if (single) parts.push(single);
+  }
+  return parts;
+}
+
 function buildRecentContextBlock(
   turns,
-  { currentText = '', limit = 16, maxAgeMs = 300000, maxChars = 3200, now = Date.now() } = {}
+  { currentText = '', limit = 24, maxAgeMs = 900000, maxChars = 4500, now = Date.now() } = {}
 ) {
   if (!Array.isArray(turns) || turns.length === 0) return '';
-  const currentNorm = String(currentText || '').replace(/\s+/g, ' ').trim();
+  const currentUtterances = extractCurrentChannelUtterances(currentText);
+  // Dedup only the immediate trailing turns that match the current utterance parts so older short replies are never dropped
+  const remainingUtterances = currentUtterances.slice();
   const candidates = [];
+
   for (let i = turns.length - 1; i >= 0 && candidates.length < limit; i--) {
     const t = turns[i];
     if (!t || !t.text) continue;
     if (maxAgeMs > 0 && Number.isFinite(t.ts) && (now - t.ts) > maxAgeMs) break;
     const clean = String(t.text).replace(/\s+/g, ' ').trim();
     if (!clean) continue;
-    // Skip turns whose text is already verbatim in the current utterance payload
-    if (currentNorm && currentNorm.includes(clean)) continue;
+
+    // Only check the tail window (last 4 entries) against current channel texts
+    if (i >= turns.length - 4 && remainingUtterances.length) {
+      const matchIdx = remainingUtterances.findIndex((u) => u === clean || (u.endsWith(clean) && clean.length >= 6));
+      if (matchIdx >= 0) {
+        if (remainingUtterances[matchIdx] === clean) remainingUtterances.splice(matchIdx, 1);
+        continue;
+      }
+    }
+
     const speaker = t.channel === 'them' ? 'Собеседник' : 'Я';
     candidates.push(`${speaker}: ${clean}`);
   }
@@ -124,11 +157,11 @@ const MODES = {
     },
     build(ctx) {
       if (ctx.userText && ctx.userText.trim()) {
-        const prior = buildRecentContextBlock(ctx.transcript || [], { currentText: ctx.userText, limit: 12, maxChars: 2400 });
+        const prior = buildRecentContextBlock(ctx.transcript || [], { currentText: ctx.userText, limit: 18, maxChars: 3200 });
         const prefix = prior ? `Недавний разговор до этого (контекст):\n${prior}\n\n` : '';
         return prefix + 'Свежая речь во время показа экрана:\n' + ctx.userText + '\n\nОтветь на вопрос с опорой на скриншот экрана и недавний контекст.';
       }
-      const recent = buildRecentContextBlock(ctx.transcript || [], { limit: 12, maxChars: 2400 }) || formatTranscript(ctx.transcript || [], 8);
+      const recent = buildRecentContextBlock(ctx.transcript || [], { limit: 18, maxChars: 3200 }) || formatTranscript(ctx.transcript || [], 8);
       if (recent) {
         return 'Недавний контекст диалога (если относится к экрану):\n' + recent + '\n\nПосмотри на скриншот и реши задачу или ответь на вопрос с экрана.';
       }
@@ -171,8 +204,8 @@ const MODES = {
       return applyRules(basePrompt, aiRules);
     },
     build(ctx) {
-      const t = formatTranscript(ctx.transcript, 12);
-      return (t ? 'Недавний разговор:\n' + t + '\n\n' : '') + 'Вопрос: ' + ctx.userText;
+      const prior = buildRecentContextBlock(ctx.transcript || [], { currentText: ctx.userText || '', limit: 18, maxChars: 3200 });
+      return (prior ? 'Недавний разговор до этого:\n' + prior + '\n\n' : '') + 'Вопрос: ' + ctx.userText;
     }
   }
 };
