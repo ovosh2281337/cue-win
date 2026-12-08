@@ -48,15 +48,26 @@
   let busy = false;
   let activeCardId = null;
   let pinnedAnswerEl = null;
+  let pinnedScrollContainer = null;
   let pinRafId = 0;
   let lastProgrammaticScrollTop = -1;
   const MAX_RESPONSES = 20;
-  const MAX_CARDS = 8;
+  const MAX_CARDS = 12;
   const cards = new Map();
   const cardOrder = [];
+  const slotCards = [null, null];
+  let latestSlotIdx = -1;
+  let autoSplitActive = false;
+  let autoComposerExpanded = false;
 
+  const panelWrap = $('#panel-wrap');
   const questionTabs = $('#question-tabs');
   const messages = $('#messages');
+  const autoSplitGrid = $('#auto-split-grid');
+  const autoCompactBar = $('#auto-compact-bar');
+  const autoCollapseComposerBtn = $('#auto-collapse-composer-btn');
+  const slotEls = [$('#auto-slot-0'), $('#auto-slot-1')];
+  const slotBodyEls = [$('#auto-slot-body-0'), $('#auto-slot-body-1')];
   const input = $('#input');
   const placeholder = $('#placeholder');
   const composer = $('#composer');
@@ -64,42 +75,54 @@
   // ---- answer scroll pinning (pin to start of response) ------------------
   function cancelAnswerPin() {
     pinnedAnswerEl = null;
+    pinnedScrollContainer = null;
     lastProgrammaticScrollTop = -1;
     if (pinRafId) { cancelAnimationFrame(pinRafId); pinRafId = 0; }
   }
 
-  messages.addEventListener('wheel', cancelAnswerPin, { passive: true });
-  messages.addEventListener('pointerdown', cancelAnswerPin, { passive: true });
-  messages.addEventListener('touchstart', cancelAnswerPin, { passive: true });
-  messages.addEventListener('scroll', () => {
-    if (!pinnedAnswerEl || lastProgrammaticScrollTop < 0) return;
-    if (Math.abs(messages.scrollTop - lastProgrammaticScrollTop) > 2) {
-      cancelAnswerPin();
-    }
-  }, { passive: true });
+  function bindScrollCancel(container) {
+    if (!container) return;
+    const cancelIfTarget = () => {
+      if (!pinnedScrollContainer || pinnedScrollContainer === container) cancelAnswerPin();
+    };
+    container.addEventListener('wheel', cancelIfTarget, { passive: true });
+    container.addEventListener('pointerdown', cancelIfTarget, { passive: true });
+    container.addEventListener('touchstart', cancelIfTarget, { passive: true });
+    container.addEventListener('scroll', () => {
+      if (!pinnedAnswerEl || pinnedScrollContainer !== container || lastProgrammaticScrollTop < 0) return;
+      if (Math.abs(container.scrollTop - lastProgrammaticScrollTop) > 2) {
+        cancelAnswerPin();
+      }
+    }, { passive: true });
+  }
+  bindScrollCancel(messages);
+  bindScrollCancel(slotBodyEls[0]);
+  bindScrollCancel(slotBodyEls[1]);
 
-  function getAnswerStartScrollTop(messagesEl, element) {
-    const mRect = messagesEl.getBoundingClientRect();
+  function getAnswerStartScrollTop(containerEl, element) {
+    const mRect = containerEl.getBoundingClientRect();
     const eRect = element.getBoundingClientRect();
-    return Math.max(0, Math.round(messagesEl.scrollTop + (eRect.top - mRect.top) - 8));
+    return Math.max(0, Math.round(containerEl.scrollTop + (eRect.top - mRect.top) - 8));
   }
 
   function flushAnswerPin(releaseAfter = false) {
     const el = pinnedAnswerEl;
-    if (!el || !el.isConnected || !messages.contains(el)) {
+    const scroller = pinnedScrollContainer || messages;
+    if (!el || !scroller || !el.isConnected || !scroller.contains(el)) {
       cancelAnswerPin();
       return;
     }
-    const targetTop = getAnswerStartScrollTop(messages, el);
-    const maxTop = Math.max(0, messages.scrollHeight - messages.clientHeight);
+    const targetTop = getAnswerStartScrollTop(scroller, el);
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     const nextTop = Math.min(targetTop, maxTop);
-    if (Math.abs(messages.scrollTop - nextTop) >= 1) {
-      messages.scrollTop = nextTop;
+    if (Math.abs(scroller.scrollTop - nextTop) >= 1) {
+      scroller.scrollTop = nextTop;
     }
-    lastProgrammaticScrollTop = messages.scrollTop;
+    lastProgrammaticScrollTop = scroller.scrollTop;
     window.scrollTo(0, 0);
     if (releaseAfter) {
       pinnedAnswerEl = null;
+      pinnedScrollContainer = null;
       lastProgrammaticScrollTop = -1;
     }
   }
@@ -113,11 +136,22 @@
     });
   }
 
-  function revealAnswerStart(element) {
+  function revealAnswerStart(element, container = null) {
     if (!element) return;
+    const scroller = container || messages;
     pinnedAnswerEl = element;
-    lastProgrammaticScrollTop = messages.scrollTop;
+    pinnedScrollContainer = scroller;
+    lastProgrammaticScrollTop = scroller.scrollTop;
     scheduleAnswerPin(element, false);
+  }
+
+  function getCardScrollContainer(card) {
+    if (!card) return null;
+    if (autoSplitActive) {
+      const idx = slotCards.indexOf(card.cardId);
+      return idx >= 0 ? slotBodyEls[idx] : null;
+    }
+    return card.cardId === activeCardId ? messages : null;
   }
 
   // ---- markdown render ---------------------------------------------------
@@ -150,8 +184,25 @@
     return html;
   }
 
+  function isAutoSplitEnabled(mode) {
+    return mode === 'them' || mode === 'both';
+  }
+
+  function getCardCharLength(card) {
+    if (!card || !card.turns) return 0;
+    let total = 0;
+    for (const t of card.turns.values()) {
+      total += (t.aiEl && t.aiEl.dataset.raw ? t.aiEl.dataset.raw.length : 0);
+    }
+    return total;
+  }
+
   function syncTabsVisibility() {
     if (!questionTabs) return;
+    if (autoSplitActive) {
+      questionTabs.classList.toggle('hidden', cardOrder.length <= 2);
+      return;
+    }
     questionTabs.classList.toggle('hidden', cardOrder.length === 0);
   }
 
@@ -163,10 +214,185 @@
     setBusy(anyManualStreaming);
   }
 
+  function syncCompactBarState() {
+    if (panelWrap) {
+      panelWrap.classList.toggle('auto-split', autoSplitActive);
+      panelWrap.classList.toggle('auto-compact', autoSplitActive && !autoComposerExpanded);
+    }
+    if (messages) messages.classList.toggle('hidden', autoSplitActive);
+    if (autoSplitGrid) autoSplitGrid.classList.toggle('hidden', !autoSplitActive);
+    if (autoCompactBar) autoCompactBar.classList.toggle('hidden', !(autoSplitActive && !autoComposerExpanded));
+    if (autoCollapseComposerBtn) autoCollapseComposerBtn.classList.toggle('hidden', !autoSplitActive);
+  }
+
+  function updateSlotPlaceholders() {
+    const meta = getActiveProviderMeta(settings);
+    for (let i = 0; i < 2; i++) {
+      const body = slotBodyEls[i];
+      if (!body) continue;
+      let ph = body.querySelector('.auto-slot-placeholder');
+      const hasCard = !!(slotCards[i] && cards.has(slotCards[i]));
+      if (hasCard) {
+        if (ph) ph.classList.add('hidden');
+        continue;
+      }
+      if (!ph) {
+        ph = document.createElement('div');
+        ph.className = 'auto-slot-placeholder';
+        body.appendChild(ph);
+      }
+      ph.classList.remove('hidden');
+      ph.innerHTML = '';
+      const msg = document.createElement('div');
+      msg.textContent = i === 0
+        ? 'Первый ответ появится здесь автоматически — руки можно не держать на клавиатуре.'
+        : 'Следующий ответ придёт сюда — левая колонка останется неподвижной, пока ты её дочитываешь.';
+      ph.appendChild(msg);
+      if (i === 0 && !meta.isReady) {
+        const warn = document.createElement('div');
+        warn.className = 'hk-warn auto-slot-warn';
+        const txt = document.createElement('span');
+        txt.textContent = meta.warnText;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Настроить API';
+        btn.addEventListener('click', () => openSettings('keys'));
+        warn.append(txt, btn);
+        ph.appendChild(warn);
+      }
+    }
+  }
+
+  function renderSplitSlots() {
+    for (const c of cards.values()) {
+      const inSlot = autoSplitActive && slotCards.includes(c.cardId);
+      if (!inSlot) {
+        c.paneEl.classList.toggle('hidden', autoSplitActive || c.cardId !== activeCardId);
+        if (c.paneEl.parentNode !== messages) {
+          messages.appendChild(c.paneEl);
+        }
+      }
+    }
+    if (!autoSplitActive) {
+      syncTabsVisibility();
+      return;
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const slotEl = slotEls[i];
+      const bodyEl = slotBodyEls[i];
+      if (!slotEl || !bodyEl) continue;
+
+      const cid = slotCards[i];
+      const card = cid && cards.has(cid) ? cards.get(cid) : null;
+      if (!card) slotCards[i] = null;
+
+      if (card) {
+        card.unread = false;
+        card.paneEl.classList.remove('hidden');
+        if (card.paneEl.parentNode !== bodyEl) {
+          bodyEl.appendChild(card.paneEl);
+        }
+      }
+
+      const isStreaming = !!(card && card.streamingCount > 0);
+      const isLive = !!(card && i === latestSlotIdx);
+      const isPrevious = !!(card && !isLive);
+      slotEl.classList.toggle('is-empty', !card);
+      slotEl.classList.toggle('is-live', isLive);
+      slotEl.classList.toggle('is-previous', isPrevious);
+      slotEl.classList.toggle('is-streaming', isStreaming);
+      slotEl.classList.toggle('is-selected', !!(card && card.cardId === activeCardId));
+
+      const badgeEl = slotEl.querySelector('.auto-slot-badge');
+      if (badgeEl) {
+        if (!card) badgeEl.textContent = i === 0 ? 'СЛОТ 1' : 'СЛОТ 2';
+        else if (isStreaming) badgeEl.textContent = 'СТРИМ';
+        else if (isLive) badgeEl.textContent = 'НОВЫЙ';
+        else badgeEl.textContent = 'ПРЕДЫДУЩИЙ';
+      }
+
+      const titleEl = slotEl.querySelector('.auto-slot-title');
+      if (titleEl) {
+        titleEl.textContent = card ? (card.title || 'Вопрос') : (i === 0 ? 'Ожидание вопроса' : 'Следующий вопрос');
+      }
+
+      const closeBtn = slotEl.querySelector('.auto-slot-close');
+      if (closeBtn) closeBtn.classList.toggle('hidden', !card);
+    }
+
+    updateSlotPlaceholders();
+    for (const c of cards.values()) updateCardTabVisual(c);
+    syncTabsVisibility();
+  }
+
+  function assignCardToSlot(cardId) {
+    if (!autoSplitActive || !cards.has(cardId)) return -1;
+    const existingIdx = slotCards.indexOf(cardId);
+    if (existingIdx >= 0) {
+      latestSlotIdx = existingIdx;
+      renderSplitSlots();
+      return existingIdx;
+    }
+
+    let targetIdx = slotCards[0] ? (slotCards[1] ? -1 : 1) : 0;
+    if (targetIdx < 0) {
+      const otherIdx = latestSlotIdx === 0 ? 1 : 0;
+      const curIdx = 1 - otherIdx;
+      const curCard = cards.get(slotCards[curIdx]);
+      const otherCard = cards.get(slotCards[otherIdx]);
+      const now = Date.now();
+      const curStreaming = !!(curCard && curCard.streamingCount > 0);
+      const otherStreaming = !!(otherCard && otherCard.streamingCount > 0);
+
+      if (otherStreaming && !curStreaming) {
+        targetIdx = curIdx;
+      } else if (
+        curCard && otherCard && !curStreaming &&
+        (now - (curCard.lastActivityAt || 0)) < 10000 &&
+        getCardCharLength(curCard) < 70 &&
+        getCardCharLength(otherCard) >= 90 &&
+        (now - (otherCard.lastActivityAt || 0)) < 25000
+      ) {
+        // Burst protection: overwrite a brief noise/blip card instead of a substantial recent answer
+        targetIdx = curIdx;
+      } else {
+        targetIdx = otherIdx;
+      }
+    }
+
+    slotCards[targetIdx] = cardId;
+    latestSlotIdx = targetIdx;
+    renderSplitSlots();
+    return targetIdx;
+  }
+
+  function seedSlotsFromRecentCards() {
+    if (!autoSplitActive) return;
+    if (slotCards[0] && !cards.has(slotCards[0])) slotCards[0] = null;
+    if (slotCards[1] && !cards.has(slotCards[1])) slotCards[1] = null;
+    if (slotCards[0] || slotCards[1]) {
+      renderSplitSlots();
+      return;
+    }
+    const recent = cardOrder.slice(-2);
+    if (recent.length === 1) {
+      slotCards[0] = recent[0];
+      latestSlotIdx = 0;
+    } else if (recent.length === 2) {
+      slotCards[0] = recent[0];
+      slotCards[1] = recent[1];
+      latestSlotIdx = 1;
+    } else {
+      latestSlotIdx = -1;
+    }
+    renderSplitSlots();
+  }
+
   function updateCardTabVisual(card) {
     if (!card || !card.tabEl) return;
     card.tabEl.classList.toggle('active', card.cardId === activeCardId);
-    card.tabEl.classList.toggle('unread', !!card.unread && card.cardId !== activeCardId);
+    card.tabEl.classList.toggle('unread', !!card.unread && card.cardId !== activeCardId && !slotCards.includes(card.cardId));
     card.tabEl.classList.toggle('streaming', (card.streamingCount || 0) > 0);
     card.tabEl.setAttribute('aria-selected', String(card.cardId === activeCardId));
     if (card.titleEl) card.titleEl.textContent = card.title || 'Вопрос';
@@ -174,6 +400,26 @@
 
   function selectCard(cardId) {
     if (!cards.has(cardId)) return;
+    if (autoSplitActive) {
+      activeCardId = cardId;
+      let idx = slotCards.indexOf(cardId);
+      if (idx < 0) {
+        const curLive = latestSlotIdx >= 0 ? latestSlotIdx : 0;
+        const other = 1 - curLive;
+        const otherStreaming = !!(slotCards[other] && cards.get(slotCards[other])?.streamingCount > 0);
+        idx = !slotCards[0] ? 0 : (!slotCards[1] ? 1 : (otherStreaming ? curLive : other));
+        slotCards[idx] = cardId;
+      }
+      renderSplitSlots();
+      const card = cards.get(cardId);
+      const bodyEl = slotBodyEls[idx];
+      const latestTurn = card.latestTurnId ? card.turns.get(card.latestTurnId) : null;
+      if (latestTurn && latestTurn.aiEl && bodyEl) {
+        revealAnswerStart(latestTurn.aiEl, bodyEl);
+      }
+      return;
+    }
+
     if (activeCardId && cards.has(activeCardId) && activeCardId !== cardId) {
       cards.get(activeCardId).lastScrollTop = messages.scrollTop;
     }
@@ -190,7 +436,7 @@
     }
     const latestTurn = card.latestTurnId ? card.turns.get(card.latestTurnId) : null;
     if (latestTurn && latestTurn.aiEl && (card.streamingCount > 0 || wasUnread)) {
-      revealAnswerStart(latestTurn.aiEl);
+      revealAnswerStart(latestTurn.aiEl, messages);
     } else if (card.paneEl.lastElementChild) {
       messages.scrollTop = card.lastScrollTop ?? Math.max(0, messages.scrollHeight - messages.clientHeight);
     }
@@ -201,16 +447,25 @@
     if (!card) return;
     const idx = cardOrder.indexOf(cardId);
     if (idx >= 0) cardOrder.splice(idx, 1);
+    const slotIdx = slotCards.indexOf(cardId);
+    if (slotIdx >= 0) {
+      slotCards[slotIdx] = null;
+      if (latestSlotIdx === slotIdx) {
+        const otherIdx = 1 - slotIdx;
+        latestSlotIdx = slotCards[otherIdx] ? otherIdx : -1;
+      }
+    }
     card.tabEl.remove();
     card.paneEl.remove();
     cards.delete(cardId);
     if (activeCardId === cardId) {
       const nextId = cardOrder[Math.min(idx, cardOrder.length - 1)] || null;
       activeCardId = null;
-      if (nextId) selectCard(nextId);
+      if (nextId && !autoSplitActive) selectCard(nextId);
+      else if (nextId) activeCardId = nextId;
       else showHotkeyHelp();
     }
-    syncTabsVisibility();
+    renderSplitSlots();
     refreshBusyFromCards();
   }
 
@@ -222,7 +477,11 @@
     const isNew = !card;
     if (isNew) {
       while (cardOrder.length >= MAX_CARDS) {
-        const dropId = cardOrder.find((id) => id !== activeCardId && !(cards.get(id)?.streamingCount > 0)) || cardOrder[0];
+        const dropId = cardOrder.find((id) =>
+          id !== activeCardId &&
+          !slotCards.includes(id) &&
+          !(cards.get(id)?.streamingCount > 0)
+        ) || cardOrder.find((id) => !(cards.get(id)?.streamingCount > 0)) || cardOrder[0];
         if (!dropId) break;
         closeCard(dropId);
       }
@@ -278,6 +537,8 @@
         cardId,
         title: title || 'Вопрос',
         isAuto: !!isAuto,
+        createdAt: Date.now(),
+        lastActivityAt: Date.now(),
         tabEl,
         titleEl,
         paneEl,
@@ -290,8 +551,18 @@
       cards.set(cardId, card);
       cardOrder.push(cardId);
       syncTabsVisibility();
-    } else if (title && !card.title) {
-      card.title = title;
+    } else {
+      if (title && !card.title) card.title = title;
+      card.lastActivityAt = Date.now();
+    }
+
+    if (autoSplitActive) {
+      assignCardToSlot(cardId);
+      if (focusPolicy === 'focus' || !activeCardId || !cards.has(activeCardId) || !slotCards.includes(activeCardId)) {
+        activeCardId = cardId;
+      }
+      renderSplitSlots();
+      return card;
     }
 
     const hadActive = !!(activeCardId && cards.has(activeCardId));
@@ -317,9 +588,12 @@
     }
     cards.clear();
     cardOrder.length = 0;
+    slotCards[0] = null;
+    slotCards[1] = null;
+    latestSlotIdx = -1;
     activeCardId = null;
     messages.innerHTML = '';
-    syncTabsVisibility();
+    renderSplitSlots();
   }
 
   function startCardAi(card, turnId, small) {
@@ -334,7 +608,8 @@
     const tObj = { turnId: tid, aiEl, caretEl, finished: false };
     card.turns.set(tid, tObj);
     card.latestTurnId = tid;
-    if (card.cardId === activeCardId) revealAnswerStart(aiEl);
+    const scroller = getCardScrollContainer(card);
+    if (scroller) revealAnswerStart(aiEl, scroller);
     return tObj;
   }
 
@@ -359,7 +634,8 @@
     } else {
       aiEl.appendChild(span);
     }
-    if (card.cardId === activeCardId && t && pinnedAnswerEl === aiEl) {
+    const scroller = getCardScrollContainer(card);
+    if (scroller && t && pinnedAnswerEl === aiEl) {
       scheduleAnswerPin(aiEl, false);
     }
   }
@@ -375,12 +651,14 @@
     if (tObj && !tObj.finished) {
       tObj.finished = true;
       card.streamingCount = Math.max(0, (card.streamingCount || 0) - 1);
+      card.lastActivityAt = Date.now();
       if (tObj.aiEl) {
         const finishedEl = tObj.aiEl;
         const raw = finishedEl.dataset.raw || '';
         finishedEl.innerHTML = renderMarkdown(raw);
         tObj.caretEl = null;
-        if (card.cardId === activeCardId && pinnedAnswerEl === finishedEl && raw.trim()) {
+        const scroller = getCardScrollContainer(card);
+        if (scroller && pinnedAnswerEl === finishedEl && raw.trim()) {
           flushAnswerPin(false);
           scheduleAnswerPin(finishedEl, true);
         } else if (pinnedAnswerEl === finishedEl) {
@@ -389,6 +667,7 @@
       }
     }
     updateCardTabVisual(card);
+    if (autoSplitActive) renderSplitSlots();
     refreshBusyFromCards();
   }
 
@@ -414,8 +693,11 @@
       el = document.createElement('div');
       el.id = 'cue-status';
       const panelMain = document.getElementById('panel-main');
+      const compactBar = document.getElementById('auto-compact-bar');
       const actionRow = document.getElementById('action-row');
-      if (panelMain && actionRow && actionRow.parentNode === panelMain) {
+      if (panelMain && compactBar && compactBar.parentNode === panelMain) {
+        panelMain.insertBefore(el, compactBar);
+      } else if (panelMain && actionRow && actionRow.parentNode === panelMain) {
         panelMain.insertBefore(el, actionRow);
       } else if (panelMain) {
         panelMain.appendChild(el);
@@ -488,6 +770,7 @@
     }
 
     messages.appendChild(card);
+    if (autoSplitActive) renderSplitSlots();
   }
 
   function applyPlatformLabels() {
@@ -501,7 +784,9 @@
       '#hk-screen': HOTKEYS.screen,
       '#hk-rec': HOTKEYS.rec,
       '#hk-hide': HOTKEYS.hide,
-      '#hk-quit': HOTKEYS.quit
+      '#hk-quit': HOTKEYS.quit,
+      '#ac-kbd-audio': HOTKEYS.audio,
+      '#ac-kbd-screen': HOTKEYS.screen
     };
     for (const [sel, val] of Object.entries(map)) {
       const el = $(sel);
@@ -625,6 +910,9 @@
 
   function updateAutoModeUI(mode) {
     const norm = ['off', 'them', 'both'].includes(mode) ? mode : 'off';
+    const prevSplit = autoSplitActive;
+    autoSplitActive = isAutoSplitEnabled(norm);
+    if (!autoSplitActive) autoComposerExpanded = false;
     if (settings) {
       settings.localGigaam = { ...(settings.localGigaam || {}), autoMode: norm };
     }
@@ -645,6 +933,18 @@
     document.querySelectorAll('#auto-mode-seg .s-seg-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.autoMode === norm);
     });
+
+    syncCompactBarState();
+    if (autoSplitActive && !prevSplit) {
+      seedSlotsFromRecentCards();
+    } else if (!autoSplitActive && prevSplit) {
+      renderSplitSlots();
+      const targetId = activeCardId || cardOrder[cardOrder.length - 1];
+      if (targetId && cards.has(targetId)) selectCard(targetId);
+      else showHotkeyHelp();
+    } else {
+      renderSplitSlots();
+    }
   }
 
   async function setAutoMode(mode, silent = false) {
@@ -685,9 +985,55 @@
     cue.ask({ mode, text: text || '', cardId: mode === 'ask' ? activeCardId : undefined });
   }
 
-  document.querySelectorAll('.act').forEach((btn) => {
+  document.querySelectorAll('.act, #auto-compact-bar .ac-btn[data-mode]').forEach((btn) => {
     btn.addEventListener('click', () => runMode(btn.dataset.mode, ''));
   });
+
+  const expandComposerBtn = $('#auto-expand-composer-btn');
+  if (expandComposerBtn) {
+    expandComposerBtn.addEventListener('click', () => {
+      autoComposerExpanded = true;
+      syncCompactBarState();
+      if (input) input.focus();
+    });
+  }
+  if (autoCollapseComposerBtn) {
+    autoCollapseComposerBtn.addEventListener('click', () => {
+      autoComposerExpanded = false;
+      syncCompactBarState();
+    });
+  }
+  const acHistoryBtn = $('#ac-history-btn');
+  if (acHistoryBtn) {
+    acHistoryBtn.addEventListener('click', () => (sidebarOpen ? hideSidebar() : showSidebar()));
+  }
+  const acSettingsBtn = $('#ac-settings-btn');
+  if (acSettingsBtn) {
+    acSettingsBtn.addEventListener('click', () => { void openSettings('keys'); });
+  }
+
+  for (let i = 0; i < 2; i++) {
+    const slotEl = slotEls[i];
+    if (!slotEl) continue;
+    const headEl = slotEl.querySelector('.auto-slot-head');
+    const closeEl = slotEl.querySelector('.auto-slot-close');
+    if (headEl) {
+      headEl.addEventListener('click', () => {
+        const cid = slotCards[i];
+        if (cid && cards.has(cid)) {
+          activeCardId = cid;
+          renderSplitSlots();
+        }
+      });
+    }
+    if (closeEl) {
+      closeEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const cid = slotCards[i];
+        if (cid) closeCard(cid);
+      });
+    }
+  }
 
   function syncPlaceholder() {
     if (!placeholder || !input) return;
@@ -712,6 +1058,10 @@
     input.value = '';
     syncPlaceholder();
     updateSendButtonState();
+    if (autoSplitActive && autoComposerExpanded) {
+      autoComposerExpanded = false;
+      syncCompactBarState();
+    }
     runMode('ask', text);
   }
 
@@ -731,12 +1081,20 @@
   $('#input-area').addEventListener('click', () => input.focus());
 
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && input.value.trim()) {
-      e.preventDefault();
-      input.value = '';
-      syncPlaceholder();
-      updateSendButtonState();
-      return;
+    if (e.key === 'Escape') {
+      if (input.value.trim()) {
+        e.preventDefault();
+        input.value = '';
+        syncPlaceholder();
+        updateSendButtonState();
+        return;
+      }
+      if (autoSplitActive && autoComposerExpanded) {
+        e.preventDefault();
+        autoComposerExpanded = false;
+        syncCompactBarState();
+        return;
+      }
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
@@ -1239,6 +1597,20 @@
     if (channel === 'you' || channel === 'them') updateTranscriptInterim(channel, clean);
   });
 
+  function summarizeUserBubble(rawBubble) {
+    const text = String(rawBubble || '').trim();
+    if (!text) return '';
+    const themMatch = /(?:^|\n)Собеседник(?:\s*\([^)]*\))?:\s*\n?([\s\S]+)$/i.exec(text);
+    if (themMatch) {
+      return 'Собеседник: ' + themMatch[1].replace(/\s+/g, ' ').trim();
+    }
+    const autoPrefixMatch = /^Авто\s*\([^)]+\):\s*\n?([\s\S]+)$/i.exec(text);
+    if (autoPrefixMatch) {
+      return autoPrefixMatch[1].replace(/\s+/g, ' ').trim();
+    }
+    return text.replace(/^(?:Я\s*\(микрофон\)|Собеседник\s*\(наушники\)):\s*/i, '').replace(/\s+/g, ' ').trim();
+  }
+
   cue.on('llm:start', ({ cardId, turnId, title, userBubble, small, source, isAuto, focusPolicy }) => {
     const id = cardId || `q-${cardOrder.length + 1}`;
     const tid = turnId || `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1247,17 +1619,37 @@
     const groups = card.paneEl.querySelectorAll('.response-group');
     if (groups.length >= MAX_RESPONSES && groups[0]) groups[0].remove();
 
+    const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const group = document.createElement('div');
     group.className = 'response-group';
     const sep = document.createElement('div');
     sep.className = 'response-sep';
-    sep.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    sep.textContent = timeLabel;
     group.appendChild(sep);
 
     if (userBubble) {
+      const fullText = source === 'recent-audio' ? 'Распознано и отправлено:\n' + userBubble : userBubble;
+      const strip = document.createElement('button');
+      strip.type = 'button';
+      strip.className = 'auto-q-strip';
+      strip.title = fullText;
+      strip.setAttribute('aria-expanded', 'false');
+      const qSpan = document.createElement('span');
+      qSpan.className = 'auto-q-text';
+      qSpan.textContent = summarizeUserBubble(userBubble);
+      const tSpan = document.createElement('span');
+      tSpan.className = 'auto-q-time';
+      tSpan.textContent = timeLabel;
+      strip.append(qSpan, tSpan);
+      strip.addEventListener('click', () => {
+        const expanded = group.classList.toggle('expanded-q');
+        strip.setAttribute('aria-expanded', String(expanded));
+      });
+      group.appendChild(strip);
+
       const b = document.createElement('div');
       b.className = 'user-bubble';
-      b.textContent = source === 'recent-audio' ? 'Распознано и отправлено:\n' + userBubble : userBubble;
+      b.textContent = fullText;
       group.appendChild(b);
     }
 
@@ -1273,9 +1665,12 @@
     card.turns.set(tid, { turnId: tid, aiEl, caretEl, finished: false });
     card.latestTurnId = tid;
     card.streamingCount = (card.streamingCount || 0) + 1;
-    if (card.cardId !== activeCardId) card.unread = true;
+    card.lastActivityAt = Date.now();
+    if (!autoSplitActive && card.cardId !== activeCardId) card.unread = true;
     updateCardTabVisual(card);
-    if (card.cardId === activeCardId) revealAnswerStart(aiEl);
+    if (autoSplitActive) renderSplitSlots();
+    const scroller = getCardScrollContainer(card);
+    if (scroller) revealAnswerStart(aiEl, scroller);
     refreshBusyFromCards();
   });
 
@@ -1493,7 +1888,8 @@
     settings = await cue.settingsSet(settings);
     if (cheatsheetDirty) await applyLiveCheatsheet();
     updateModelBadge();
-    if (!document.querySelector('#messages .response-group')) showHotkeyHelp();
+    if (!cards.size) showHotkeyHelp();
+    else if (autoSplitActive) renderSplitSlots();
     fillSettings();
     return true;
   }

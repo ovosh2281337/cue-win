@@ -61,6 +61,49 @@
             <div id="question-tabs" class="hidden" role="tablist" aria-label="Карточки вопросов"></div>
             <div id="messages" role="log" aria-live="polite"></div>
 
+            <!-- Dual-column Ping-Pong Auto HUD (Variant B) -->
+            <div id="auto-split-grid" class="hidden" aria-label="Две колонки автоответов">
+              <section class="auto-slot is-empty" id="auto-slot-0" data-slot="0" aria-label="Левая колонка ответа">
+                <header class="auto-slot-head">
+                  <span class="auto-slot-dot" aria-hidden="true"></span>
+                  <span class="auto-slot-badge">СЛОТ 1</span>
+                  <span class="auto-slot-title">Ожидание вопроса</span>
+                  <button type="button" class="auto-slot-close hidden" data-slot="0" title="Очистить колонку" aria-label="Очистить левую колонку">×</button>
+                </header>
+                <div class="auto-slot-body" id="auto-slot-body-0" role="log" aria-live="polite">
+                  <div class="auto-slot-placeholder">Первый ответ появится здесь автоматически — руки можно не держать на клавиатуре.</div>
+                </div>
+              </section>
+              <section class="auto-slot is-empty" id="auto-slot-1" data-slot="1" aria-label="Правая колонка ответа">
+                <header class="auto-slot-head">
+                  <span class="auto-slot-dot" aria-hidden="true"></span>
+                  <span class="auto-slot-badge">СЛОТ 2</span>
+                  <span class="auto-slot-title">Следующий вопрос</span>
+                  <button type="button" class="auto-slot-close hidden" data-slot="1" title="Очистить колонку" aria-label="Очистить правую колонку">×</button>
+                </header>
+                <div class="auto-slot-body" id="auto-slot-body-1" role="log" aria-live="polite">
+                  <div class="auto-slot-placeholder">Следующий ответ придёт сюда — левая колонка останется неподвижной, пока ты её дочитываешь.</div>
+                </div>
+              </section>
+            </div>
+
+            <!-- Compact Auto HUD bottom strip -->
+            <div id="auto-compact-bar" class="hidden" aria-label="Компактная панель авто-режима">
+              <button id="auto-expand-composer-btn" class="ac-btn ac-input-trigger" type="button" title="Раскрыть текстовый ввод">
+                <span>Спросить текстом…</span>
+              </button>
+              <button class="ac-btn ac-primary" data-mode="recentAudio" type="button" title="Ответить по звуку вручную (Ctrl+↵)">
+                <span>По звуку</span>
+                <kbd id="ac-kbd-audio">Ctrl+↵</kbd>
+              </button>
+              <button class="ac-btn" data-mode="leetcode" type="button" title="Скриншот экрана + звук (Ctrl+H)">
+                <span>Экран</span>
+                <kbd id="ac-kbd-screen">Ctrl+H</kbd>
+              </button>
+              <button id="ac-history-btn" class="ac-btn" type="button" title="История распознанной речи">История</button>
+              <button id="ac-settings-btn" class="ac-btn" type="button" title="Настройки (Ctrl+,)">Настройки</button>
+            </div>
+
             <!-- Action buttons with explicit hotkeys -->
             <div id="action-row" aria-label="Быстрые действия">
               <button class="act act-primary" data-mode="recentAudio" type="button"
@@ -97,6 +140,9 @@
                   <span class="ic"></span>
                   <span>Настройки</span>
                   <kbd class="kbd-mini" id="settings-kbd">Ctrl+,</kbd>
+                </button>
+                <button id="auto-collapse-composer-btn" class="tool-btn hidden" type="button" title="Свернуть ввод (Esc)">
+                  <span>Свернуть</span>
                 </button>
                 <div class="spacer"></div>
                 <button id="send-btn" type="button" title="Отправить вопрос (Enter)" aria-label="Отправить"></button>

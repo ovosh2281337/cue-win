@@ -148,13 +148,51 @@ async function startLocalGigaam(settings) {
   }
 }
 
+const WINDOW_WIDTH_NORMAL = 780;
+const WINDOW_WIDTH_AUTO_SPLIT = 1020;
+const WINDOW_HEIGHT_DEFAULT = 680;
+
+function isAutoSplitEnabled(settingsOrMode) {
+  const mode = typeof settingsOrMode === 'string'
+    ? settingsOrMode
+    : ((settingsOrMode && settingsOrMode.localGigaam && settingsOrMode.localGigaam.autoMode) || 'off');
+  return mode === 'them' || mode === 'both';
+}
+
+function applyWindowLayoutForAutoMode(autoMode) {
+  if (!win || win.isDestroyed()) return;
+  const split = isAutoSplitEnabled(autoMode);
+  const b = win.getBounds();
+  const display = screen.getDisplayMatching(b);
+  const workArea = (display && display.workArea) || screen.getPrimaryDisplay().workArea;
+  const targetW = Math.min(split ? WINDOW_WIDTH_AUTO_SPLIT : WINDOW_WIDTH_NORMAL, workArea.width - 24);
+  const targetH = Math.min(WINDOW_HEIGHT_DEFAULT, workArea.height - 24);
+  if (b.width === targetW && b.height === targetH) return;
+
+  const centerX = b.x + b.width / 2;
+  let nextX = Math.round(centerX - targetW / 2);
+  nextX = Math.max(workArea.x + 12, Math.min(nextX, workArea.x + workArea.width - targetW - 12));
+  const nextY = Math.max(workArea.y, Math.min(b.y, workArea.y + workArea.height - 40));
+
+  try {
+    win.setResizable(true);
+    win.setBounds({ x: nextX, y: nextY, width: targetW, height: targetH });
+    win.setResizable(false);
+  } catch (err) {
+    console.log('[cue] window resize error:', err && err.message);
+  }
+  if (!process.env.CUE_NO_PROTECT && WIN_SUPPORTS_CONTENT_PROTECTION) {
+    win.setContentProtection(true);
+  }
+}
+
 // -------- window --------
 function createWindow() {
   const { workArea } = screen.getPrimaryDisplay();
-  const W = Math.min(780, workArea.width - 24);
-  const H = Math.min(680, workArea.height - 24);
-
   const savedSettings = store.getSettings();
+  const W = Math.min(isAutoSplitEnabled(savedSettings) ? WINDOW_WIDTH_AUTO_SPLIT : WINDOW_WIDTH_NORMAL, workArea.width - 24);
+  const H = Math.min(WINDOW_HEIGHT_DEFAULT, workArea.height - 24);
+
   let startX = Math.round(workArea.x + (workArea.width - W) / 2);
   let startY = workArea.y + 6;
 
@@ -763,6 +801,7 @@ ipcMain.handle('settings:get', () => store.getSettings());
 ipcMain.handle('settings:set', (_e, patch) => {
   const next = store.setSettings(patch);
   const autoMode = (next.localGigaam && next.localGigaam.autoMode) || 'off';
+  applyWindowLayoutForAutoMode(autoMode);
   if (gigaamTranscriber) gigaamTranscriber.setConfig({ autoMode });
   send('auto:mode', { autoMode });
   return next;
@@ -771,6 +810,7 @@ ipcMain.handle('auto:set-mode', (_e, rawMode) => {
   const mode = ['off', 'them', 'both'].includes(rawMode) ? rawMode : 'off';
   const next = store.setSettings({ localGigaam: { autoMode: mode } });
   const applied = (next.localGigaam && next.localGigaam.autoMode) || mode;
+  applyWindowLayoutForAutoMode(applied);
   if (gigaamTranscriber) gigaamTranscriber.setConfig({ autoMode: applied });
   send('auto:mode', { autoMode: applied });
   return { autoMode: applied };
