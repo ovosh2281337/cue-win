@@ -8,6 +8,41 @@ function formatTranscript(turns, limit) {
   return recent.map((t) => (t.channel === 'them' ? 'Them: ' : 'You: ') + t.text).join('\n');
 }
 
+function buildRecentContextBlock(
+  turns,
+  { currentText = '', limit = 16, maxAgeMs = 300000, maxChars = 3200, now = Date.now() } = {}
+) {
+  if (!Array.isArray(turns) || turns.length === 0) return '';
+  const currentNorm = String(currentText || '').replace(/\s+/g, ' ').trim();
+  const candidates = [];
+  for (let i = turns.length - 1; i >= 0 && candidates.length < limit; i--) {
+    const t = turns[i];
+    if (!t || !t.text) continue;
+    if (maxAgeMs > 0 && Number.isFinite(t.ts) && (now - t.ts) > maxAgeMs) break;
+    const clean = String(t.text).replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    // Skip turns whose text is already verbatim in the current utterance payload
+    if (currentNorm && currentNorm.includes(clean)) continue;
+    const speaker = t.channel === 'them' ? 'Собеседник' : 'Я';
+    candidates.push(`${speaker}: ${clean}`);
+  }
+  if (!candidates.length) return '';
+  candidates.reverse();
+
+  // Keep the most recent turns within maxChars budget
+  const picked = [];
+  let chars = 0;
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const line = candidates[i];
+    const nextChars = chars + line.length + (picked.length ? 1 : 0);
+    if (picked.length > 0 && nextChars > maxChars) break;
+    picked.push(line);
+    chars = nextChars;
+  }
+  picked.reverse();
+  return picked.join('\n');
+}
+
 function applyRules(prompt, aiRules) {
   return appendAiRules(prompt, aiRules);
 }
@@ -37,7 +72,8 @@ const MODES = {
         '— НИКАКОГО канцелярита («данный подход», «в свою очередь», «является», «осуществляется», «решают задачу принципиально по-разному»).\n' +
         '— Не обращайся ко мне как бот («Готов к следующим вопросам», «Откройте в вашей системе…») — говори так, будто это я сам отвечаю собеседнику вслух.\n\n' +
         'Пример правильного живого ответа: «В бэггинге деревья учатся параллельно и независимо на случайных подвыборках, как в Random Forest — это хорошо снижает разброс. А в бустинге модели строятся по очереди, каждая следующая исправляет ошибки предыдущей, поэтому смещение падает, но без аккуратной настройки проще переобучиться.»\n\n' +
-        'Во входе передаются два канала речи после GigaAM v4: «Я (микрофон)» и «Собеседник (наушники)». ' +
+        'Во входе передаются свежие реплики («Я (микрофон)» и «Собеседник (наушники)»), а также при наличии — недавний предшествующий разговор (включая вводные фразы и реплики, на которые раньше не требовался ответ). ' +
+        'Учитывай предшествующий разговор, чтобы не терять постановку задачи, ограничения и прошлые реплики, но отвечай именно на актуальный вопрос или просьбу из свежих реплик. ' +
         'Если в «Собеседник (наушники)» есть осмысленный вопрос или просьба, отвечай именно на него, учитывая сказанное мной в «Я (микрофон)» без лишних повторов. ' +
         'Если «Собеседник (наушники)» пуст («(тишина)»), содержит лишь короткий обрывок или шум, а в «Я (микрофон)» звучит явный вопрос или задача — отвечай на последний осмысленный вопрос из «Я (микрофон)». ' +
         'Постороннюю бытовую болтовню и фразы про саму программу игнорируй.\n\n' +
@@ -57,7 +93,11 @@ const MODES = {
 
       return applyRules(basePrompt, aiRules);
     },
-    build(ctx) { return ctx.userText; }
+    build(ctx) {
+      const prior = buildRecentContextBlock(ctx.transcript || [], { currentText: ctx.userText || '' });
+      if (!prior) return ctx.userText;
+      return `Недавний разговор до этого (контекст, включая пропущенные фразы):\n${prior}\n\nТекущие реплики (отвечай на них):\n${ctx.userText}`;
+    }
   },
 
   leetcode: {
@@ -84,9 +124,11 @@ const MODES = {
     },
     build(ctx) {
       if (ctx.userText && ctx.userText.trim()) {
-        return 'Свежая речь во время показа экрана:\n' + ctx.userText + '\n\nОтветь на вопрос с опорой на скриншот экрана.';
+        const prior = buildRecentContextBlock(ctx.transcript || [], { currentText: ctx.userText, limit: 12, maxChars: 2400 });
+        const prefix = prior ? `Недавний разговор до этого (контекст):\n${prior}\n\n` : '';
+        return prefix + 'Свежая речь во время показа экрана:\n' + ctx.userText + '\n\nОтветь на вопрос с опорой на скриншот экрана и недавний контекст.';
       }
-      const recent = formatTranscript(ctx.transcript || [], 6);
+      const recent = buildRecentContextBlock(ctx.transcript || [], { limit: 12, maxChars: 2400 }) || formatTranscript(ctx.transcript || [], 8);
       if (recent) {
         return 'Недавний контекст диалога (если относится к экрану):\n' + recent + '\n\nПосмотри на скриншот и реши задачу или ответь на вопрос с экрана.';
       }
@@ -135,4 +177,4 @@ const MODES = {
   }
 };
 
-module.exports = { MODES, formatTranscript };
+module.exports = { MODES, formatTranscript, buildRecentContextBlock };

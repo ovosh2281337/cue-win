@@ -419,6 +419,7 @@ async function streamQuestionCard({
   focusPolicy = 'focus',
   useConversationHistory = false,
   lastRawUserText = '',
+  historyUserText = '',
 }) {
   let cardCtx = cardContexts.get(cardId);
   if (!cardCtx) {
@@ -589,14 +590,15 @@ async function streamQuestionCard({
     }
 
     if (answer) {
+      const storedUserText = (historyUserText && String(historyUserText).trim()) || built;
       cardCtx.updatedAt = Date.now();
       cardCtx.lastAssistantText = String(answer).trim().slice(-280);
-      cardCtx.turns.push({ role: 'user', text: built }, { role: 'assistant', text: answer });
+      cardCtx.turns.push({ role: 'user', text: storedUserText }, { role: 'assistant', text: answer });
       if (cardCtx.turns.length > MAX_RECENT_AUDIO_TURNS) {
         cardCtx.turns.splice(0, cardCtx.turns.length - MAX_RECENT_AUDIO_TURNS);
       }
       if (useConversationHistory) {
-        recentAudioHistory.push({ role: 'user', text: built }, { role: 'assistant', text: answer });
+        recentAudioHistory.push({ role: 'user', text: storedUserText }, { role: 'assistant', text: answer });
         if (recentAudioHistory.length > MAX_RECENT_AUDIO_TURNS) {
           recentAudioHistory.splice(0, recentAudioHistory.length - MAX_RECENT_AUDIO_TURNS);
         }
@@ -650,7 +652,7 @@ async function handleAutoTurn(ev) {
     decision = await llm.decide({
       channel: ev.channel || 'them',
       utterance: text,
-      recentTurns: transcript.slice(-4),
+      recentTurns: transcript.slice(-8),
       activeTopic,
     });
   } catch (err) {
@@ -715,6 +717,7 @@ async function handleAutoTurn(ev) {
     focusPolicy,
     useConversationHistory: true,
     lastRawUserText: text,
+    historyUserText: userText,
   });
 }
 
@@ -813,6 +816,7 @@ async function runFeature(mode, userText, options = {}) {
       focusPolicy: 'focus',
       useConversationHistory,
       lastRawUserText: shortSourceText,
+      historyUserText: userText || built,
     });
   } catch (e) {
     send('llm:error', { message: e && e.message ? e.message : String(e) });

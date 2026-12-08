@@ -253,9 +253,10 @@ async function decideAutoTurn({
 
   const speakerLabel = channel === 'you' ? 'Я (микрофон)' : 'Собеседник (наушники)';
   const recentBlock = (recentTurns || [])
-    .slice(-3)
+    .slice(-8)
     .map((t) => `${t.channel === 'you' ? 'Я' : 'Собеседник'}: ${t.text}`)
-    .join('\n');
+    .join('\n')
+    .slice(-1800);
 
   const parts = [];
   if (recentBlock) parts.push(`Недавний диалог:\n${recentBlock}`);
@@ -654,9 +655,10 @@ async function decideAutoTurnOpenAI({
 
   const speakerLabel = channel === 'you' ? 'Я (микрофон)' : 'Собеседник (наушники)';
   const recentBlock = (recentTurns || [])
-    .slice(-3)
+    .slice(-8)
     .map((t) => `${t.channel === 'you' ? 'Я' : 'Собеседник'}: ${t.text}`)
-    .join('\n');
+    .join('\n')
+    .slice(-1800);
 
   const parts = [];
   if (recentBlock) parts.push(`Недавний диалог:\n${recentBlock}`);
