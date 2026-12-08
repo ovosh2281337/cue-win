@@ -14,6 +14,7 @@ from gigaam.streaming import GigaAMStreaming
 import numpy as np
 import torch
 
+from smart_turn import SmartTurnAnalyzer
 from streaming_vad import HybridAudio, MAX_SAMPLES, RATE
 
 VALID_MODELS = ("v4_rnnt", "v4_ctc", "v3_e2e_rnnt")
@@ -77,6 +78,9 @@ def main():
     commit_silence_ms = int(cfg.get("commitSilenceMs", 3000))
     soft_max_s = float(cfg.get("softMaxUtteranceSec", 16.0))
     max_s = float(cfg.get("maxUtteranceSec", 23.5))
+    auto_mode = str(cfg.get("autoMode") or "off")
+    if auto_mode not in ("off", "them", "both"):
+        auto_mode = "off"
     enable_stream = model_name.startswith("v4_") and (finish_mode == "fast" or live_preview)
 
     with contextlib.redirect_stdout(sys.stderr):
@@ -141,6 +145,7 @@ def main():
         }
 
     with contextlib.redirect_stdout(sys.stderr):
+        smart_turn = SmartTurnAnalyzer(intra_threads=4)
         audio = HybridAudio(
             decode_fn=decode_segment,
             stream_factory=(lambda: _StreamRunner(model, 320)) if enable_stream else None,
@@ -149,6 +154,8 @@ def main():
             soft_max_utterance_s=soft_max_s,
             max_utterance_s=max_s,
             live_preview=live_preview,
+            turn_analyzer=smart_turn,
+            auto_mode=auto_mode,
         )
 
     vad_providers = audio.channels["you"].vad.proxy.session.get_providers()
@@ -190,6 +197,10 @@ def main():
                 continue
             if action == "clear":
                 audio.clear()
+                continue
+            if action == "config":
+                next_mode = audio.set_auto_mode(str(message.get("autoMode") or "off"))
+                send("config", autoMode=next_mode)
                 continue
             if action != "recognize":
                 raise ValueError("Unknown GigaAM request")

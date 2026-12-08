@@ -409,6 +409,65 @@ kbd {
 .stt-batch { color: #93c5fd; }
 .stt-error { color: #fca5a5; }
 
+.hud-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.auto-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--tx-mut);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.auto-chip:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--bd-strong);
+  color: var(--tx-1);
+}
+
+.auto-chip.on {
+  border-color: var(--live-bd);
+  background: var(--live-bg);
+  color: #86efac;
+}
+
+.auto-chip.on-both {
+  border-color: var(--accent-bd);
+  background: var(--accent-bg);
+  color: #a6cbff;
+}
+
+.auto-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.auto-chip.on .auto-dot {
+  background: var(--live);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.6);
+}
+
+.auto-chip.on-both .auto-dot {
+  background: var(--accent);
+  box-shadow: 0 0 6px rgba(91, 155, 255, 0.6);
+}
+
 .model-chip {
   display: inline-flex;
   align-items: center;
@@ -463,6 +522,115 @@ kbd {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* ============================ Question Tabs ============================ */
+#question-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 0 8px;
+  margin-bottom: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-shrink: 0;
+  scrollbar-width: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+#question-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.q-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 215px;
+  height: 26px;
+  padding: 0 6px 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--tx-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.q-tab:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--bd-strong);
+  color: var(--tx-1);
+}
+
+.q-tab.active {
+  background: var(--accent-bg);
+  border-color: var(--accent-bd);
+  color: var(--tx-1);
+}
+
+.q-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.25);
+}
+
+.q-tab.unread .q-tab-dot {
+  background: var(--accent);
+  box-shadow: 0 0 6px rgba(91, 155, 255, 0.65);
+}
+
+.q-tab.streaming .q-tab-dot {
+  background: var(--live);
+  animation: pulse 1.3s infinite;
+}
+
+.q-tab-auto {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #86efac;
+  opacity: 0.85;
+}
+
+.q-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.q-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--tx-mut);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  margin-left: 1px;
+}
+
+.q-tab-close:hover {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fca5a5;
+}
+
+.card-pane {
+  display: flex;
+  flex-direction: column;
+}
 }
 
 #messages {
@@ -1505,6 +1673,37 @@ kbd {
 
 .info-metrics strong {
   color: var(--tx-2);
+}
+
+.s-seg {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.24);
+}
+
+.s-seg-btn {
+  flex: 1;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--tx-mut);
+  font: 550 11.5px var(--font);
+  padding: 6px 8px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.s-seg-btn:hover {
+  color: var(--tx-1);
+}
+
+.s-seg-btn.active {
+  background: var(--accent-bg);
+  color: #dbeafe;
+  box-shadow: inset 0 0 0 1px var(--accent-bd);
 }
 
 #ai-rules {

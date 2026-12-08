@@ -107,6 +107,10 @@ class HybridChannel:
         max_utterance_s: float = 23.5,
         packet_ms: int = 320,
         live_preview: bool = False,
+        turn_analyzer: Optional[object] = None,
+        auto_enabled: bool = False,
+        min_auto_speech_ms: int = 450,
+        auto_fallback_silence_ms: int = 2200,
     ):
         self.channel = channel
         self.vad = vad
@@ -119,16 +123,25 @@ class HybridChannel:
         self.max_utterance_s = min(24.0, float(max_utterance_s))
         self.packet_ms = max(160, int(packet_ms))
         self.live_preview = bool(live_preview)
+        self.turn_analyzer = turn_analyzer
+        self.auto_enabled = bool(auto_enabled)
+        self.min_auto_speech_samples = int(max(200, min_auto_speech_ms) * RATE / 1000)
+        self.auto_fallback_silence_ms = float(max(800, auto_fallback_silence_ms))
 
         self.pending = bytearray()
         self.pre_roll: deque[torch.Tensor] = deque(maxlen=10)  # 320 ms
         self.active_frames: List[torch.Tensor] = []
         self.active_samples: int = 0
+        self.speech_samples: int = 0
         self.packet_buf: List[torch.Tensor] = []
         self.packet_samples: int = 0
         self.silence_ms: float = 0.0
         self.needs_polish: bool = False
         self.new_speech_since_polish: int = 0
+        self.new_speech_since_smart_turn: int = 0
+        self.smart_turn_last_silence_ms: float = -1000.0
+        self.pending_auto_prefix: str = ""
+        self.pending_auto_prefix_ts: float = 0.0
         self.polished_e2e: str = ""
         self.polished_raw: str = ""
         self.tail_e2e: str = ""
@@ -188,11 +201,14 @@ class HybridChannel:
 
         self.active_frames.clear()
         self.active_samples = 0
+        self.speech_samples = 0
         self.packet_buf.clear()
         self.packet_samples = 0
         self.silence_ms = 0.0
         self.needs_polish = False
         self.new_speech_since_polish = 0
+        self.new_speech_since_smart_turn = 0
+        self.smart_turn_last_silence_ms = -1000.0
         self.polished_e2e = ""
         self.polished_raw = ""
         self.tail_e2e = ""
@@ -240,9 +256,12 @@ class HybridChannel:
                 self.pre_roll.clear()
                 self.active_frames = pre + [frame_t]
                 self.active_samples = sum(x.numel() for x in self.active_frames)
+                self.speech_samples = frame_t.numel()
                 self.silence_ms = 0.0
                 self.needs_polish = True
                 self.new_speech_since_polish = frame_t.numel()
+                self.new_speech_since_smart_turn = frame_t.numel()
+                self.smart_turn_last_silence_ms = -1000.0
                 if self.stream is not None:
                     self.packet_buf = list(self.active_frames)
                     self.packet_samples = self.active_samples
@@ -250,9 +269,12 @@ class HybridChannel:
                 self.active_frames.append(frame_t)
                 self.active_samples += frame_t.numel()
                 if speaking or (event and "start" in event):
+                    self.speech_samples += frame_t.numel()
                     self.silence_ms = 0.0
                     self.needs_polish = True
                     self.new_speech_since_polish += frame_t.numel()
+                    self.new_speech_since_smart_turn += frame_t.numel()
+                    self.smart_turn_last_silence_ms = -1000.0
                     if self.stream is not None:
                         self.packet_buf.append(frame_t)
                         self.packet_samples += frame_t.numel()
@@ -263,6 +285,60 @@ class HybridChannel:
                         self.silence_ms = max(
                             self.silence_ms, float(self.vad.min_silence_duration_ms)
                         )
+
+            # Auto-mode semantic turn evaluation: Silero 200ms pause -> Smart Turn v3 ONNX
+            if (
+                self.auto_enabled
+                and self.turn_analyzer is not None
+                and self.active_samples >= MIN_SEGMENT_SAMPLES
+                and self.speech_samples >= self.min_auto_speech_samples
+                and not speaking
+                and self.silence_ms >= float(self.vad.min_silence_duration_ms)
+            ):
+                should_check_turn = (
+                    self.new_speech_since_smart_turn >= MIN_SEGMENT_SAMPLES
+                    or (self.silence_ms - self.smart_turn_last_silence_ms) >= 400.0
+                )
+                if should_check_turn:
+                    self.smart_turn_last_silence_ms = self.silence_ms
+                    self.new_speech_since_smart_turn = 0
+                    wav_np = torch.cat(self.active_frames).detach().cpu().numpy()
+                    st_res = self.turn_analyzer.predict(wav_np)
+                    if st_res["complete"] or self.silence_ms >= self.auto_fallback_silence_ms:
+                        if self.needs_polish and self.active_samples >= MIN_SEGMENT_SAMPLES:
+                            self._polish_active()
+                        cur_e2e = self.polished_e2e.strip()
+                        cur_raw = self.polished_raw.strip()
+                        prefix = (
+                            self.pending_auto_prefix
+                            if (self.pending_auto_prefix and (time.monotonic() - self.pending_auto_prefix_ts) <= 35.0)
+                            else ""
+                        )
+                        full_e2e = " ".join(x for x in (prefix, cur_e2e) if x).strip()
+                        self.pending_auto_prefix = ""
+                        self.pending_auto_prefix_ts = 0.0
+                        hints = extract_raw_diff_hints(full_e2e, cur_raw)
+                        asr_ms = round(float(self.last_polish_ms), 2)
+                        audio_s = round(self.active_samples / RATE, 3)
+                        turn = self._commit_active()
+                        if turn and turn["e2e"]:
+                            events_out.append(
+                                {"type": "committed", "channel": self.channel, "text": turn["e2e"]}
+                            )
+                        if full_e2e:
+                            events_out.append(
+                                {
+                                    "type": "auto_turn",
+                                    "channel": self.channel,
+                                    "text": full_e2e,
+                                    "rawHints": hints,
+                                    "smartTurnProb": st_res["probability"],
+                                    "smartTurnMs": st_res["ms"],
+                                    "asrMs": asr_ms,
+                                    "audioSeconds": audio_s,
+                                }
+                            )
+                        continue
 
             if self.stream is not None and self.packet_samples >= self._packet_target():
                 pkt = torch.cat(self.packet_buf)
@@ -308,11 +384,19 @@ class HybridChannel:
                     events_out.append(
                         {"type": "committed", "channel": self.channel, "text": turn["e2e"]}
                     )
+                    if self.auto_enabled and (hard_cut or soft_cut):
+                        self.pending_auto_prefix = " ".join(
+                            x for x in (self.pending_auto_prefix, turn["e2e"]) if x
+                        ).strip()
+                        self.pending_auto_prefix_ts = time.monotonic()
                 if carry_tail:
                     self.active_frames = carry_tail
                     self.active_samples = sum(x.numel() for x in self.active_frames)
+                    self.speech_samples = self.active_samples
                     self.needs_polish = True
                     self.new_speech_since_polish = self.active_samples
+                    self.new_speech_since_smart_turn = self.active_samples
+                    self.smart_turn_last_silence_ms = -1000.0
                     if self.stream is not None:
                         self.packet_buf = list(self.active_frames)
                         self.packet_samples = self.active_samples
@@ -391,11 +475,16 @@ class HybridChannel:
         self.pre_roll.clear()
         self.active_frames.clear()
         self.active_samples = 0
+        self.speech_samples = 0
         self.packet_buf.clear()
         self.packet_samples = 0
         self.silence_ms = 0.0
         self.needs_polish = False
         self.new_speech_since_polish = 0
+        self.new_speech_since_smart_turn = 0
+        self.smart_turn_last_silence_ms = -1000.0
+        self.pending_auto_prefix = ""
+        self.pending_auto_prefix_ts = 0.0
         self.polished_e2e = ""
         self.polished_raw = ""
         self.tail_e2e = ""
@@ -421,7 +510,13 @@ class HybridAudio:
         soft_max_utterance_s: float = 16.0,
         max_utterance_s: float = 23.5,
         live_preview: bool = False,
+        turn_analyzer: Optional[object] = None,
+        auto_mode: str = "off",
     ):
+        self.turn_analyzer = turn_analyzer
+        self.auto_mode = auto_mode if auto_mode in ("off", "them", "both") else "off"
+        if self.auto_mode != "off" and self.turn_analyzer is not None:
+            self.turn_analyzer.ensure_loaded()
         self.channels: Dict[str, HybridChannel] = {
             ch: HybridChannel(
                 channel=ch,
@@ -433,9 +528,20 @@ class HybridAudio:
                 soft_max_utterance_s=soft_max_utterance_s,
                 max_utterance_s=max_utterance_s,
                 live_preview=live_preview,
+                turn_analyzer=turn_analyzer,
+                auto_enabled=(self.auto_mode == "both" or (self.auto_mode == "them" and ch == "them")),
             )
             for ch in ("you", "them")
         }
+
+    def set_auto_mode(self, auto_mode: str) -> str:
+        mode = auto_mode if auto_mode in ("off", "them", "both") else "off"
+        if mode != "off" and self.turn_analyzer is not None:
+            self.turn_analyzer.ensure_loaded()
+        self.auto_mode = mode
+        self.channels["them"].auto_enabled = mode in ("them", "both")
+        self.channels["you"].auto_enabled = mode == "both"
+        return mode
 
     def push(self, channel: str, pcm_bytes: bytes, end_ms: float) -> List[dict]:
         return self.channels[channel].push(pcm_bytes, end_ms)

@@ -1,5 +1,6 @@
 # Python & model caches
 .venv/
+models/
 __pycache__/
 *.pyc
 

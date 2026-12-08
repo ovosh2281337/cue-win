@@ -43,14 +43,22 @@
       <div id="panel" class="glass no-drag">
         <div id="hud-header">
           <div id="stt-status" class="stt-status stt-loading" aria-live="polite">Загружаю GigaAM v4 CUDA…</div>
-          <button id="model-chip" class="model-chip" type="button" title="Настройки Gemini API (Ctrl+,)">
-            <span class="model-dot" aria-hidden="true"></span>
-            <span id="model-chip-label">gemini-3.5-flash-lite</span>
-          </button>
+          <div class="hud-chips">
+            <button id="auto-mode-chip" class="auto-chip" type="button"
+              title="Автоответы: Smart Turn v3 + Gemini Decisions (клик: Выкл → Собеседник → Оба)">
+              <span class="auto-dot" aria-hidden="true"></span>
+              <span id="auto-mode-label">Авто: Выкл</span>
+            </button>
+            <button id="model-chip" class="model-chip" type="button" title="Настройки Gemini API (Ctrl+,)">
+              <span class="model-dot" aria-hidden="true"></span>
+              <span id="model-chip-label">gemini-3.5-flash-lite</span>
+            </button>
+          </div>
         </div>
 
         <div id="panel-columns">
           <div id="panel-main">
+            <div id="question-tabs" class="hidden" role="tablist" aria-label="Карточки вопросов"></div>
             <div id="messages" role="log" aria-live="polite"></div>
 
             <!-- Action buttons with explicit hotkeys -->
@@ -184,9 +192,16 @@
           </div>
           <div class="info-metrics">
             <span>Устройство: <strong>CUDA GPU</strong></span>
-            <span>VAD: <strong>Silero 6.3 ONNX</strong></span>
+            <span>VAD: <strong>Silero 6.3 + Smart Turn v3</strong></span>
             <span>Память буфера: <strong>90 с</strong></span>
           </div>
+        </div>
+
+        <label class="s-label">Авто-режим (Smart Turn v3 + Gemini Decisions) <span class="s-hint">автоответ без Ctrl+Enter</span></label>
+        <div class="s-seg" id="auto-mode-seg" role="group" aria-label="Режим автоответов">
+          <button type="button" class="s-seg-btn" data-auto-mode="off">Выкл</button>
+          <button type="button" class="s-seg-btn" data-auto-mode="them">Только собеседник</button>
+          <button type="button" class="s-seg-btn" data-auto-mode="both">Оба канала</button>
         </div>
 
         <label class="s-label" for="gigaam-python">Путь к Python (необязательно) <span class="s-hint">пусто = авто .venv\Scripts\python.exe</span></label>

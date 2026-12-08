@@ -54,16 +54,23 @@ try {
   Pop-Location
 }
 
-Write-Host '[3/5] Проверка CUDA и скачивание/прогрев весов GigaAM v4 + Silero VAD...'
+Write-Host '[3/5] Проверка CUDA и скачивание/прогрев весов GigaAM v4 + Silero VAD + Smart Turn v3...'
 @'
+import os
+import sys
 import torch
 from silero_vad import load_silero_vad
 import gigaam
 
+sys.path.insert(0, os.path.join(os.getcwd(), "app", "src"))
+from smart_turn import SmartTurnAnalyzer
+
 assert torch.cuda.is_available(), "CUDA недоступна (проверь драйвер NVIDIA)"
 _vad = load_silero_vad(onnx=True)
 _model = gigaam.load_model("v4_rnnt", fp16_encoder=True, use_flash=False, device="cuda")
-print("OK: CUDA GPU =", torch.cuda.get_device_name(0), "| GigaAM v4_rnnt + Silero VAD 6.3 ready")
+_st = SmartTurnAnalyzer()
+_st.ensure_loaded()
+print("OK: CUDA GPU =", torch.cuda.get_device_name(0), "| GigaAM v4_rnnt + Silero VAD 6.3 + Smart Turn v3.2 ready")
 '@ | & $VenvPy -
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

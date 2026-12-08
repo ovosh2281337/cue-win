@@ -46,14 +46,16 @@
   let cheatsheetState = { active: false, title: '', filePath: '', content: '' };
   let cheatsheetDirty = false;
   let busy = false;
-  let aiEl = null;
-  let caretEl = null;
+  let activeCardId = null;
   let pinnedAnswerEl = null;
   let pinRafId = 0;
   let lastProgrammaticScrollTop = -1;
-  let responseCount = 0;
   const MAX_RESPONSES = 20;
+  const MAX_CARDS = 8;
+  const cards = new Map();
+  const cardOrder = [];
 
+  const questionTabs = $('#question-tabs');
   const messages = $('#messages');
   const input = $('#input');
   const placeholder = $('#placeholder');
@@ -148,53 +150,228 @@
     return html;
   }
 
-  function clearMessages() {
-    cancelAnswerPin();
-    messages.innerHTML = '';
-    aiEl = null;
-    caretEl = null;
+  function syncTabsVisibility() {
+    if (!questionTabs) return;
+    questionTabs.classList.toggle('hidden', cardOrder.length === 0);
   }
 
-  function startAi(small) {
+  function refreshBusyFromCards() {
+    let anyManualStreaming = false;
+    for (const c of cards.values()) {
+      if (c.streaming && !c.isAuto) { anyManualStreaming = true; break; }
+    }
+    setBusy(anyManualStreaming);
+  }
+
+  function updateCardTabVisual(card) {
+    if (!card || !card.tabEl) return;
+    card.tabEl.classList.toggle('active', card.cardId === activeCardId);
+    card.tabEl.classList.toggle('unread', !!card.unread && card.cardId !== activeCardId);
+    card.tabEl.classList.toggle('streaming', !!card.streaming);
+    card.tabEl.setAttribute('aria-selected', String(card.cardId === activeCardId));
+    if (card.titleEl) card.titleEl.textContent = card.title || 'Вопрос';
+  }
+
+  function selectCard(cardId) {
+    if (!cards.has(cardId)) return;
+    if (activeCardId && cards.has(activeCardId) && activeCardId !== cardId) {
+      cards.get(activeCardId).lastScrollTop = messages.scrollTop;
+    }
+    activeCardId = cardId;
+    const card = cards.get(cardId);
+    card.unread = false;
+    for (const c of cards.values()) {
+      c.paneEl.classList.toggle('hidden', c.cardId !== cardId);
+      updateCardTabVisual(c);
+    }
+    if (card.tabEl && card.tabEl.scrollIntoView) {
+      card.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+    if (card.aiEl && card.streaming) {
+      revealAnswerStart(card.aiEl);
+    } else if (card.paneEl.lastElementChild) {
+      messages.scrollTop = card.lastScrollTop ?? Math.max(0, messages.scrollHeight - messages.clientHeight);
+    }
+  }
+
+  function closeCard(cardId) {
+    const card = cards.get(cardId);
+    if (!card) return;
+    const idx = cardOrder.indexOf(cardId);
+    if (idx >= 0) cardOrder.splice(idx, 1);
+    card.tabEl.remove();
+    card.paneEl.remove();
+    cards.delete(cardId);
+    if (activeCardId === cardId) {
+      const nextId = cardOrder[Math.min(idx, cardOrder.length - 1)] || null;
+      activeCardId = null;
+      if (nextId) selectCard(nextId);
+      else showHotkeyHelp();
+    }
+    syncTabsVisibility();
+    refreshBusyFromCards();
+  }
+
+  function ensureCard({ cardId, title, isAuto, focusPolicy }) {
     const helpCard = document.getElementById('hotkey-help-card');
     if (helpCard) helpCard.remove();
-    aiEl = document.createElement('div');
-    aiEl.className = 'ai-text' + (small ? ' small' : '');
-    aiEl.dataset.raw = '';
-    caretEl = document.createElement('span');
-    caretEl.className = 'ai-caret';
-    aiEl.appendChild(caretEl);
-    messages.appendChild(aiEl);
-    revealAnswerStart(aiEl);
+
+    let card = cards.get(cardId);
+    const isNew = !card;
+    if (isNew) {
+      while (cardOrder.length >= MAX_CARDS) {
+        const dropId = cardOrder.find((id) => id !== activeCardId && !cards.get(id)?.streaming) || cardOrder[0];
+        if (!dropId) break;
+        closeCard(dropId);
+      }
+
+      const paneEl = document.createElement('div');
+      paneEl.className = 'card-pane hidden';
+      paneEl.dataset.cardId = cardId;
+      messages.appendChild(paneEl);
+
+      const tabEl = document.createElement('div');
+      tabEl.className = 'q-tab';
+      tabEl.setAttribute('role', 'tab');
+      tabEl.tabIndex = 0;
+
+      const dotEl = document.createElement('span');
+      dotEl.className = 'q-tab-dot';
+      tabEl.appendChild(dotEl);
+
+      if (isAuto) {
+        const autoTag = document.createElement('span');
+        autoTag.className = 'q-tab-auto';
+        autoTag.textContent = 'Авто';
+        tabEl.appendChild(autoTag);
+      }
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'q-tab-title';
+      titleEl.textContent = title || 'Вопрос';
+      tabEl.appendChild(titleEl);
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'q-tab-close';
+      closeBtn.textContent = '×';
+      closeBtn.title = 'Закрыть карточку';
+      closeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeCard(cardId);
+      });
+      tabEl.appendChild(closeBtn);
+
+      tabEl.addEventListener('click', () => selectCard(cardId));
+      tabEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectCard(cardId);
+        }
+      });
+
+      if (questionTabs) questionTabs.appendChild(tabEl);
+
+      card = {
+        cardId,
+        title: title || 'Вопрос',
+        isAuto: !!isAuto,
+        tabEl,
+        titleEl,
+        paneEl,
+        aiEl: null,
+        caretEl: null,
+        streaming: false,
+        unread: false,
+        lastScrollTop: 0,
+      };
+      cards.set(cardId, card);
+      cardOrder.push(cardId);
+      syncTabsVisibility();
+    } else if (title && !card.title) {
+      card.title = title;
+    }
+
+    const hadActive = !!(activeCardId && cards.has(activeCardId));
+    const shouldFocus =
+      focusPolicy === 'focus' ||
+      (focusPolicy === 'keep-if-reading' && !hadActive) ||
+      (!focusPolicy && !hadActive);
+
+    if (shouldFocus) {
+      selectCard(cardId);
+    } else if (cardId !== activeCardId) {
+      card.unread = true;
+      updateCardTabVisual(card);
+    }
+    return card;
   }
 
-  function appendToken(t) {
-    if (!aiEl) startAi(false);
-    aiEl.dataset.raw += t;
+  function clearMessages() {
+    cancelAnswerPin();
+    for (const c of cards.values()) {
+      c.tabEl.remove();
+      c.paneEl.remove();
+    }
+    cards.clear();
+    cardOrder.length = 0;
+    activeCardId = null;
+    messages.innerHTML = '';
+    syncTabsVisibility();
+  }
+
+  function startCardAi(card, small) {
+    card.aiEl = document.createElement('div');
+    card.aiEl.className = 'ai-text' + (small ? ' small' : '');
+    card.aiEl.dataset.raw = '';
+    card.caretEl = document.createElement('span');
+    card.caretEl.className = 'ai-caret';
+    card.aiEl.appendChild(card.caretEl);
+    card.paneEl.appendChild(card.aiEl);
+    if (card.cardId === activeCardId) revealAnswerStart(card.aiEl);
+  }
+
+  function appendToken(cardId, t) {
+    const id = cardId || activeCardId || cardOrder[cardOrder.length - 1] || 'q-default';
+    const card = cards.get(id) || ensureCard({ cardId: id, title: 'Ответ', isAuto: false, focusPolicy: 'focus' });
+    if (!card.aiEl) startCardAi(card, false);
+    card.aiEl.dataset.raw += t;
     const span = document.createElement('span');
     span.className = 'w';
     span.textContent = t;
-    if (caretEl && caretEl.parentNode === aiEl) {
-      aiEl.insertBefore(span, caretEl);
+    if (card.caretEl && card.caretEl.parentNode === card.aiEl) {
+      card.aiEl.insertBefore(span, card.caretEl);
     } else {
-      aiEl.appendChild(span);
+      card.aiEl.appendChild(span);
     }
-    if (t && pinnedAnswerEl === aiEl) scheduleAnswerPin(aiEl, false);
+    if (card.cardId === activeCardId && t && pinnedAnswerEl === card.aiEl) {
+      scheduleAnswerPin(card.aiEl, false);
+    }
   }
 
-  function finalizeAi() {
-    if (!aiEl) return;
-    const finishedEl = aiEl;
-    const raw = finishedEl.dataset.raw || '';
-    finishedEl.innerHTML = renderMarkdown(raw);
-    aiEl = null;
-    caretEl = null;
-    if (pinnedAnswerEl === finishedEl && raw.trim()) {
-      flushAnswerPin(false);
-      scheduleAnswerPin(finishedEl, true);
-    } else if (pinnedAnswerEl === finishedEl) {
-      cancelAnswerPin();
+  function finalizeCardAi(cardId) {
+    const id = cardId || activeCardId || cardOrder[cardOrder.length - 1];
+    const card = id ? cards.get(id) : null;
+    if (!card) {
+      refreshBusyFromCards();
+      return;
     }
+    card.streaming = false;
+    if (card.aiEl) {
+      const finishedEl = card.aiEl;
+      const raw = finishedEl.dataset.raw || '';
+      finishedEl.innerHTML = renderMarkdown(raw);
+      card.aiEl = null;
+      card.caretEl = null;
+      if (card.cardId === activeCardId && pinnedAnswerEl === finishedEl && raw.trim()) {
+        flushAnswerPin(false);
+        scheduleAnswerPin(finishedEl, true);
+      } else if (pinnedAnswerEl === finishedEl) {
+        cancelAnswerPin();
+      }
+    }
+    updateCardTabVisual(card);
+    refreshBusyFromCards();
   }
 
   let busyFailsafe = null;
@@ -266,11 +443,16 @@
       `<div class="hk-row"><kbd>${esc(key)}</kbd><div class="hk-row-text"><span class="hk-row-title">${esc(title)}</span><span class="hk-row-desc">${esc(desc)}</span></div></div>`
     ).join('');
 
+    const currentAuto = (settings && settings.localGigaam && settings.localGigaam.autoMode) || 'off';
+    const subHint = currentAuto === 'off'
+      ? 'и запись запускаются автоматически. Жми клавишу вручную или включи «Авто» вверху.'
+      : 'и запись работают с Авто-режимом (Smart Turn v3 + Gemini Decisions). Ручной Ctrl+↵ тоже доступен.';
+
     card.innerHTML =
       '<div class="hk-card-head">' +
         '<span class="hk-card-title">Управление с клавиатуры</span>' +
       '</div>' +
-      '<p class="hk-card-sub">' + (isMac ? 'GigaAM v4 MLX' : 'GigaAM v4 CUDA') + ' и запись запускаются автоматически. Модель не отвечает сама — ответ приходит только по нажатию клавиши.</p>' +
+      '<p class="hk-card-sub">' + (isMac ? 'GigaAM v4 MLX ' : 'GigaAM v4 CUDA ') + subHint + '</p>' +
       `<div class="hk-grid">${gridHtml}</div>`;
 
     const hasGeminiKey = !!(settings && settings.apiKeys && settings.apiKeys.gemini && settings.apiKeys.gemini.trim());
@@ -361,12 +543,66 @@
     if (chip) chip.classList.toggle('missing-key', !hasKey);
   }
 
+  function updateAutoModeUI(mode) {
+    const norm = ['off', 'them', 'both'].includes(mode) ? mode : 'off';
+    if (settings) {
+      settings.localGigaam = { ...(settings.localGigaam || {}), autoMode: norm };
+    }
+    const chip = $('#auto-mode-chip');
+    const label = $('#auto-mode-label');
+    if (chip && label) {
+      chip.classList.remove('on', 'on-both');
+      if (norm === 'them') {
+        chip.classList.add('on');
+        label.textContent = 'Авто: Собес.';
+      } else if (norm === 'both') {
+        chip.classList.add('on-both');
+        label.textContent = 'Авто: Оба';
+      } else {
+        label.textContent = 'Авто: Выкл';
+      }
+    }
+    document.querySelectorAll('#auto-mode-seg .s-seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.autoMode === norm);
+    });
+  }
+
+  async function setAutoMode(mode, silent = false) {
+    const res = await cue.setAutoMode(mode);
+    const applied = (res && res.autoMode) || mode;
+    updateAutoModeUI(applied);
+    if (!cards.size) showHotkeyHelp();
+    if (!silent) {
+      const names = { off: 'Выкл', them: 'Только собеседник', both: 'Оба канала' };
+      showToast('Авто-режим: ' + (names[applied] || applied), 2000);
+    }
+  }
+
+  const autoChip = $('#auto-mode-chip');
+  if (autoChip) {
+    autoChip.addEventListener('click', () => {
+      const cur = (settings && settings.localGigaam && settings.localGigaam.autoMode) || 'off';
+      const order = ['off', 'them', 'both'];
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      void setAutoMode(next);
+    });
+  }
+
+  document.querySelectorAll('#auto-mode-seg .s-seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void setAutoMode(btn.dataset.autoMode || 'off');
+    });
+  });
+
+  cue.on('auto:mode', ({ autoMode }) => updateAutoModeUI(autoMode));
+
   // ---- actions & composer ------------------------------------------------
   function runMode(mode, text) {
-    if (busy) return;
+    const isAudioMode = mode === 'recentAudio' || mode === 'leetcode';
+    if (isAudioMode && busy) return;
     if (mode === 'assist' && settings?.sttProvider === 'gigaam') mode = 'recentAudio';
-    setBusy(true);
-    cue.ask({ mode, text: text || '' });
+    if (isAudioMode) setBusy(true);
+    cue.ask({ mode, text: text || '', cardId: mode === 'ask' ? activeCardId : undefined });
   }
 
   document.querySelectorAll('.act').forEach((btn) => {
@@ -923,16 +1159,12 @@
     if (channel === 'you' || channel === 'them') updateTranscriptInterim(channel, clean);
   });
 
-  cue.on('llm:start', ({ userBubble, small, source }) => {
-    const helpCard = document.getElementById('hotkey-help-card');
-    if (helpCard) helpCard.remove();
+  cue.on('llm:start', ({ cardId, title, userBubble, small, source, isAuto, focusPolicy }) => {
+    const id = cardId || `q-${cardOrder.length + 1}`;
+    const card = ensureCard({ cardId: id, title, isAuto: !!isAuto, focusPolicy: focusPolicy || 'focus' });
 
-    responseCount = messages.querySelectorAll('.response-group').length + 1;
-    if (responseCount > MAX_RESPONSES) {
-      const oldest = messages.querySelector('.response-group');
-      if (oldest) oldest.remove();
-      responseCount = MAX_RESPONSES;
-    }
+    const groups = card.paneEl.querySelectorAll('.response-group');
+    if (groups.length >= MAX_RESPONSES && groups[0]) groups[0].remove();
 
     const group = document.createElement('div');
     group.className = 'response-group';
@@ -948,25 +1180,30 @@
       group.appendChild(b);
     }
 
-    aiEl = document.createElement('div');
-    aiEl.className = 'ai-text' + (small ? ' small' : '');
-    aiEl.dataset.raw = '';
-    caretEl = document.createElement('span');
-    caretEl.className = 'ai-caret';
-    aiEl.appendChild(caretEl);
-    group.appendChild(aiEl);
-    messages.appendChild(group);
-    revealAnswerStart(aiEl);
-    setBusy(true);
+    card.aiEl = document.createElement('div');
+    card.aiEl.className = 'ai-text' + (small ? ' small' : '');
+    card.aiEl.dataset.raw = '';
+    card.caretEl = document.createElement('span');
+    card.caretEl.className = 'ai-caret';
+    card.aiEl.appendChild(card.caretEl);
+    group.appendChild(card.aiEl);
+    card.paneEl.appendChild(group);
+
+    card.streaming = true;
+    if (card.cardId !== activeCardId) card.unread = true;
+    updateCardTabVisual(card);
+    if (card.cardId === activeCardId) revealAnswerStart(card.aiEl);
+    refreshBusyFromCards();
   });
 
-  cue.on('llm:token', ({ text }) => appendToken(text));
-  cue.on('llm:done', () => { finalizeAi(); setBusy(false); });
-  cue.on('llm:error', ({ message }) => {
-    if (!aiEl) startAi(true);
-    aiEl.dataset.raw = 'Ошибка: ' + message;
-    finalizeAi();
-    setBusy(false);
+  cue.on('llm:token', ({ cardId, text }) => appendToken(cardId, text));
+  cue.on('llm:done', ({ cardId } = {}) => finalizeCardAi(cardId));
+  cue.on('llm:error', ({ cardId, message }) => {
+    const id = cardId || activeCardId || cardOrder[cardOrder.length - 1] || 'q-err';
+    const card = cards.get(id) || ensureCard({ cardId: id, title: 'Ошибка', isAuto: false, focusPolicy: 'focus' });
+    if (!card.aiEl) startCardAi(card, true);
+    card.aiEl.dataset.raw = 'Ошибка: ' + message;
+    finalizeCardAi(card.cardId);
     showStatus(message);
   });
 
@@ -1074,6 +1311,8 @@
     $('#gigaam-python').value = (settings.localGigaam && settings.localGigaam.pythonPath) || '';
     $('#ai-rules').value = settings.aiRules || '';
     updateAiRulesCounter();
+    const autoMode = (settings.localGigaam && settings.localGigaam.autoMode) || 'off';
+    updateAutoModeUI(autoMode);
     const hasKey = !!$('#key-gemini').value.trim();
     $('#s-status').textContent = hasKey
       ? `Готово · Gemini (${$('#model-gemini').value || 'gemini-3.5-flash-lite'})`
@@ -1176,6 +1415,14 @@
       e.preventDefault();
       if (scrim.classList.contains('hidden')) void openSettings('keys');
       else void closeSettings();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '8') {
+      const idx = Number(e.key) - 1;
+      if (cardOrder[idx]) {
+        e.preventDefault();
+        selectCard(cardOrder[idx]);
+      }
     }
   });
 
@@ -1223,6 +1470,7 @@
     applyPlatformLabels();
     updateContextBadge();
     updateModelBadge();
+    updateAutoModeUI((settings.localGigaam && settings.localGigaam.autoMode) || 'off');
     showHotkeyHelp();
     syncPlaceholder();
     updateSendButtonState();

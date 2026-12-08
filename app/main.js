@@ -4,7 +4,7 @@ const os = require('os');
 const path = require('path');
 const store = require('./src/store');
 const { captureScreenshot } = require('./src/screen');
-const { createLLM } = require('./src/llm');
+const { createLLM, extractShortTitle } = require('./src/llm');
 const { MODES } = require('./src/prompts');
 const { loadCheatsheet, getCheatsheetState, setLiveCheatsheet } = require('./src/cheatsheet');
 const { GigaamTranscriber } = require('./src/gigaam-transcriber');
@@ -40,6 +40,20 @@ let gigaamTranscriber = null;
 let desiredCaptureState = false;
 let captureTransition = Promise.resolve(false);
 let autoCaptureTriggered = false;
+let nextCardSeq = 1;
+let lastAutoCardId = null;
+let autoTurnChain = Promise.resolve();
+const cardContexts = new Map();
+const MAX_CARD_CONTEXTS = 16;
+const AUTO_FOLLOWUP_WINDOW_MS = 180000;
+
+function trimCardContexts() {
+  while (cardContexts.size > MAX_CARD_CONTEXTS) {
+    const oldestKey = cardContexts.keys().next().value;
+    if (!oldestKey) break;
+    cardContexts.delete(oldestKey);
+  }
+}
 
 function send(ch, data) {
   if (win && !win.isDestroyed()) win.webContents.send(ch, data);
@@ -112,6 +126,12 @@ async function startLocalGigaam(settings) {
     onVad: ({ channel, speaking }) => send('vad:state', { channel, speaking }),
     onInterim: ({ channel, text, final }) => send('stt:interim', { channel, text, final: !!final }),
     onCommitted: ({ channel, text }) => publishTranscript(channel, text, false),
+    onAutoTurn: (ev) => {
+      autoTurnChain = autoTurnChain
+        .catch(() => {})
+        .then(() => handleAutoTurn(ev))
+        .catch((err) => console.log('[auto] error', err && err.message));
+    },
     onError: (error) => {
       send('stt:status', { provider: 'gigaam', status: 'error' });
       send('status', { message: `Ошибка GigaAM v4 CUDA: ${error.message}` });
@@ -309,13 +329,323 @@ async function captureScreenSafe(mode) {
   }
 }
 
-// -------- feature runner --------
-async function runFeature(mode, userText) {
-  if (state.busy) return;
+// -------- per-card LLM streaming + Auto-Mode Decisions pipeline --------
+function formatStatusSummary(prefix, { ttftMs, modelName, attemptId, fallbackTotalMs }) {
+  const modelTag = modelName ? ` (${modelName})` : '';
+  const retryTag = attemptId === 2 ? ' (попытка #2)' : '';
+  const totalSuffix = Number.isFinite(fallbackTotalMs) ? ` (всего ${fallbackTotalMs} мс)` : '';
+  const llmPart = `LLM${modelTag} 1-й токен: ${ttftMs} мс${retryTag}${totalSuffix}`;
+  return prefix ? `${prefix} · ${llmPart}` : llmPart;
+}
+
+async function streamQuestionCard({
+  cardId,
+  title,
+  mode,
+  built,
+  userBubble,
+  imageDataUrl = null,
+  settings,
+  llm,
+  statusPrefix = '',
+  small = false,
+  source = null,
+  isAuto = false,
+  isFollowup = false,
+  focusPolicy = 'focus',
+  useConversationHistory = false,
+  lastRawUserText = '',
+}) {
+  let cardCtx = cardContexts.get(cardId);
+  if (!cardCtx) {
+    cardCtx = {
+      cardId,
+      title: title || 'Вопрос',
+      lastUserText: lastRawUserText,
+      turns: [],
+      updatedAt: Date.now(),
+    };
+    cardContexts.set(cardId, cardCtx);
+    trimCardContexts();
+  } else if (lastRawUserText) {
+    cardCtx.lastUserText = lastRawUserText;
+  }
+
+  send('llm:start', {
+    cardId,
+    title: cardCtx.title,
+    userBubble,
+    small: !!small,
+    source,
+    isAuto: !!isAuto,
+    isFollowup: !!isFollowup,
+    focusPolicy,
+  });
+
+  if (!llm.ready) {
+    send('llm:error', {
+      cardId,
+      message: llm.configurationError || 'Добавь Gemini API Key в Настройках (Ctrl+,).',
+    });
+    return;
+  }
+
+  const def = MODES[mode] || MODES.ask;
+  const system = def.buildSystem(settings.aiRules || '');
+
+  let watchdog = null;
+  let rearm = () => {};
+  const stalled = new Promise((_res, reject) => {
+    rearm = () => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => reject(new Error('Модель не отвечает (таймаут). Повтори запрос.')), STREAM_INACTIVITY_MS);
+    };
+    rearm();
+  });
+
+  let streamSettled = false;
+  let answer;
+  let winner = null;
+  let hedgeTimer = null;
+  let attempt2Started = false;
+  let completedAttempts = 0;
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const acFallback = new AbortController();
+  const baseTurns = isFollowup && cardCtx.turns.length
+    ? cardCtx.turns
+    : (useConversationHistory ? recentAudioHistory : []);
+  const turnsList = [...baseTurns, { role: 'user', text: built }];
+  const tLlmStart = Date.now();
+  let firstTokenRecorded = false;
+
+  const hedgedStream = new Promise((resolve, reject) => {
+    const startAttempt = (attemptId, controller) => {
+      llm.stream({
+        system,
+        turns: turnsList,
+        imageDataUrl,
+        signal: controller.signal,
+        onRetry: ({ nextAttempt, maxAttempts }) => {
+          if (!streamSettled && (winner === null || winner === attemptId)) {
+            send('status', { message: `Gemini 503 — автоповтор ${nextAttempt}/${maxAttempts}…` });
+          }
+        },
+        onToken: (t) => {
+          if (streamSettled) return;
+          if (winner === null) {
+            winner = attemptId;
+            clearTimeout(hedgeTimer);
+            const otherAc = attemptId === 1 ? ac2 : ac1;
+            try { otherAc.abort(); } catch (_) {}
+          }
+          if (winner === attemptId) {
+            if (!firstTokenRecorded && t) {
+              firstTokenRecorded = true;
+              const ttftMs = Date.now() - tLlmStart;
+              console.log(`[llm] card=${cardId} TTFT=${ttftMs}ms model=${llm.model} attempt=${attemptId}`);
+              send('status', { message: formatStatusSummary(statusPrefix, { ttftMs, attemptId }) });
+            }
+            rearm();
+            send('llm:token', { cardId, text: t });
+          }
+        },
+      }).then((resultText) => {
+        if (winner === null) {
+          winner = attemptId;
+          clearTimeout(hedgeTimer);
+          const otherAc = attemptId === 1 ? ac2 : ac1;
+          try { otherAc.abort(); } catch (_) {}
+        }
+        if (winner === attemptId) resolve(resultText);
+      }).catch((err) => {
+        completedAttempts++;
+        if (winner !== null && winner !== attemptId) return;
+        if (attempt2Started && completedAttempts < 2 && winner === null) return;
+        if (winner === null || winner === attemptId) reject(err);
+      });
+    };
+
+    startAttempt(1, ac1);
+    hedgeTimer = setTimeout(() => {
+      if (winner === null && !streamSettled) {
+        attempt2Started = true;
+        console.log(`[llm] No response within 3s (card=${cardId}), sending hedge attempt #2...`);
+        startAttempt(2, ac2);
+      }
+    }, HEDGE_TIMEOUT_MS);
+  });
+
+  try {
+    try {
+      answer = await Promise.race([hedgedStream, stalled]);
+    } catch (err) {
+      if (!settings.smart && err && err.code === 'EMPTY_RESPONSE' && winner === null) {
+        const fallbackLlm = createLLM({ ...settings, smart: true });
+        if (fallbackLlm.ready && fallbackLlm.model !== llm.model) {
+          clearTimeout(hedgeTimer);
+          try { ac1.abort(); } catch (_) {}
+          try { ac2.abort(); } catch (_) {}
+          send('status', { message: `Пустой ответ от ${llm.model} — пробую ${fallbackLlm.model}…` });
+          const tFallbackStart = Date.now();
+          rearm();
+          answer = await Promise.race([
+            fallbackLlm.stream({
+              system,
+              turns: turnsList,
+              imageDataUrl,
+              signal: acFallback.signal,
+              onToken: (t) => {
+                if (streamSettled) return;
+                if (!firstTokenRecorded && t) {
+                  firstTokenRecorded = true;
+                  const ttftMs = Date.now() - tFallbackStart;
+                  const fallbackTotalMs = Date.now() - tLlmStart;
+                  send('status', {
+                    message: formatStatusSummary(statusPrefix, { ttftMs, modelName: fallbackLlm.model, fallbackTotalMs }),
+                  });
+                }
+                rearm();
+                send('llm:token', { cardId, text: t });
+              },
+            }),
+            stalled,
+          ]);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    if (answer) {
+      cardCtx.updatedAt = Date.now();
+      cardCtx.turns.push({ role: 'user', text: built }, { role: 'assistant', text: answer });
+      if (cardCtx.turns.length > MAX_RECENT_AUDIO_TURNS) {
+        cardCtx.turns.splice(0, cardCtx.turns.length - MAX_RECENT_AUDIO_TURNS);
+      }
+      if (useConversationHistory) {
+        recentAudioHistory.push({ role: 'user', text: built }, { role: 'assistant', text: answer });
+        if (recentAudioHistory.length > MAX_RECENT_AUDIO_TURNS) {
+          recentAudioHistory.splice(0, recentAudioHistory.length - MAX_RECENT_AUDIO_TURNS);
+        }
+      }
+    }
+    send('llm:done', { cardId });
+  } catch (e) {
+    send('llm:error', { cardId, message: e && e.message ? e.message : String(e) });
+  } finally {
+    streamSettled = true;
+    clearTimeout(watchdog);
+    clearTimeout(hedgeTimer);
+    try { ac1.abort(); } catch (_) {}
+    try { ac2.abort(); } catch (_) {}
+    try { acFallback.abort(); } catch (_) {}
+  }
+}
+
+async function handleAutoTurn(ev) {
+  const text = (ev && ev.text ? String(ev.text) : '').trim();
+  if (!text) return;
+
+  const settings = store.getSettings();
+  const autoMode = (settings.localGigaam && settings.localGigaam.autoMode) || 'off';
+  if (autoMode === 'off') return;
+  if (autoMode === 'them' && ev.channel !== 'them') return;
+
+  const llm = createLLM(settings);
+  if (!llm.ready) {
+    send('status', { message: 'Авто-режим: укажи Gemini API Key в Настройках (Ctrl+,).' });
+    return;
+  }
+
+  const recentAutoCtx = lastAutoCardId ? cardContexts.get(lastAutoCardId) : null;
+  const hasFreshTopic = !!(
+    recentAutoCtx && (Date.now() - recentAutoCtx.updatedAt) <= AUTO_FOLLOWUP_WINDOW_MS
+  );
+  const activeTopic = hasFreshTopic
+    ? `${recentAutoCtx.title}${recentAutoCtx.lastUserText ? ' — ' + recentAutoCtx.lastUserText : ''}`
+    : '';
+
+  const stProbPct = Math.round((ev.smartTurnProb || 0) * 100);
+  send('status', { message: `Smart Turn (${ev.smartTurnMs || 0} мс, ${stProbPct}%) · Decisions…` });
+
+  let decision;
+  try {
+    decision = await llm.decide({
+      channel: ev.channel || 'them',
+      utterance: text,
+      recentTurns: transcript.slice(-4),
+      activeTopic,
+    });
+  } catch (err) {
+    console.log('[auto] Decisions error:', err && err.message);
+    send('status', { message: `Decisions ошибка: ${err && err.message ? err.message : err}` });
+    return;
+  }
+
+  if (!decision.needsAnswer) {
+    console.log(`[auto] skip (${decision.ms}ms): "${text.slice(0, 60)}" scores=${JSON.stringify(decision.scores)}`);
+    if (!decision.skipped) {
+      send('status', { message: `Decisions (${decision.ms} мс): не вопрос · пропуск` });
+    }
+    return;
+  }
+
+  let imageDataUrl = null;
+  if (decision.needsScreen) {
+    imageDataUrl = await captureScreenSafe('auto');
+  }
+
+  const isFollowup = !!(decision.isFollowup && hasFreshTopic);
+  const cardId = isFollowup ? recentAutoCtx.cardId : `q-${nextCardSeq++}`;
+  const title = isFollowup ? recentAutoCtx.title : extractShortTitle(text, 'Авто-вопрос');
+  const focusPolicy = isFollowup ? 'keep' : 'keep-if-reading';
+
+  const hints = Array.isArray(ev.rawHints) && ev.rawHints.length
+    ? `\n\nАкустические варианты английских терминов: ${ev.rawHints.join(', ')}`
+    : '';
+  const channelHeader = ev.channel === 'you' ? 'Я (микрофон)' : 'Собеседник (наушники)';
+  const userText = ev.channel === 'you'
+    ? `Я (микрофон):\n${text}\n\nСобеседник (наушники):\n(тишина)${hints}`
+    : `Я (микрофон):\n(тишина)\n\nСобеседник (наушники):\n${text}${hints}`;
+
+  const mode = imageDataUrl ? 'leetcode' : 'recentAudio';
+  const def = MODES[mode];
+  const built = def.build({ transcript, userText });
+  const userBubble = imageDataUrl ? `Авто (экран + звук · ${channelHeader}):\n${text}` : `${channelHeader}:\n${text}`;
+  const statusPrefix = `Smart Turn ${ev.smartTurnMs || 0} мс · GigaAM ${ev.asrMs || 0} мс · Decisions ${decision.ms} мс`;
+
+  send('status', { message: `${statusPrefix} · жду Gemini…` });
+  lastAutoCardId = cardId;
+
+  void streamQuestionCard({
+    cardId,
+    title,
+    mode,
+    built,
+    userBubble,
+    imageDataUrl,
+    settings,
+    llm,
+    statusPrefix,
+    small: false,
+    source: 'auto-turn',
+    isAuto: true,
+    isFollowup,
+    focusPolicy,
+    useConversationHistory: true,
+    lastRawUserText: text,
+  });
+}
+
+async function runFeature(mode, userText, options = {}) {
+  const isManualAudio = mode === 'recentAudio' || mode === 'leetcode';
+  if (isManualAudio && state.busy) return;
   const def = MODES[mode];
   if (!def) return;
-  state.busy = true;
-  let streamSettled = false;
+  if (isManualAudio) state.busy = true;
 
   try {
     const settings = store.getSettings();
@@ -323,6 +653,7 @@ async function runFeature(mode, userText) {
     const llm = createLLM(settings);
     let gigaamTimings = null;
     let imageDataUrl = null;
+    let shortSourceText = userText || '';
 
     if (mode === 'recentAudio') {
       const tTrigger = Date.now();
@@ -339,6 +670,7 @@ async function runFeature(mode, userText) {
         return;
       }
       userText = audioRes.userText;
+      shortSourceText = audioRes.userText;
       gigaamTimings = audioRes.gigaamTimings;
       send('status', { message: `GigaAM v4 CUDA: ${gigaamTimings.totalMs} мс (сервер ${gigaamTimings.serverMs} мс) · жду LLM…` });
     } else if (mode === 'leetcode') {
@@ -356,6 +688,7 @@ async function runFeature(mode, userText) {
       imageDataUrl = capturedImg;
       if (audioRes && audioRes.hasSpeech) {
         userText = audioRes.userText;
+        shortSourceText = audioRes.userText;
         gigaamTimings = audioRes.gigaamTimings;
         send('status', { message: `Экран + GigaAM v4 CUDA: ${gigaamTimings.totalMs} мс (сервер ${gigaamTimings.serverMs} мс) · жду LLM…` });
       }
@@ -367,168 +700,65 @@ async function runFeature(mode, userText) {
         ? (userText ? 'С экрана + звук:\n' + userText : 'С экрана')
         : (userText || null);
 
-    send('llm:start', { userBubble, small: !!def.small, source: mode === 'recentAudio' ? 'recent-audio' : null });
+    const requestedCardId = options && typeof options.cardId === 'string' && options.cardId.trim()
+      ? options.cardId.trim()
+      : null;
+    const isFollowup = !!(mode === 'ask' && requestedCardId && cardContexts.has(requestedCardId));
+    const cardId = isFollowup ? requestedCardId : `q-${nextCardSeq++}`;
 
-    if (!llm.ready) {
-      send('llm:error', { message: llm.configurationError || 'Добавь Gemini API Key в Настройках (Ctrl+,).' });
-      return;
-    }
+    let title = 'Ответ';
+    if (mode === 'recap') title = 'Разбор звонка';
+    else if (mode === 'leetcode') title = extractShortTitle(shortSourceText.replace(/Я \(микрофон\):|Собеседник \(наушники\):|\(тишина\)/g, ''), 'С экрана');
+    else title = extractShortTitle(shortSourceText.replace(/Я \(микрофон\):|Собеседник \(наушники\):|\(тишина\)/g, ''), 'По звуку');
 
-    const settingsForPrompt = store.getSettings();
-    const system = def.buildSystem(settingsForPrompt.aiRules || '');
     const built = def.build({ transcript, userText: userText || '' });
+    const statusPrefix = gigaamTimings
+      ? `GigaAM v4 CUDA: ${gigaamTimings.totalMs} мс (сервер ${gigaamTimings.serverMs} мс)`
+      : '';
 
-    let watchdog = null;
-    let rearm = () => {};
-    const stalled = new Promise((_res, reject) => {
-      rearm = () => {
-        clearTimeout(watchdog);
-        watchdog = setTimeout(() => reject(new Error('Модель не отвечает (таймаут). Повтори запрос.')), STREAM_INACTIVITY_MS);
-      };
-      rearm();
+    if (isManualAudio) state.busy = false;
+    await streamQuestionCard({
+      cardId,
+      title,
+      mode,
+      built,
+      userBubble,
+      imageDataUrl,
+      settings,
+      llm,
+      statusPrefix,
+      small: !!def.small,
+      source: mode === 'recentAudio' ? 'recent-audio' : null,
+      isAuto: false,
+      isFollowup,
+      focusPolicy: 'focus',
+      useConversationHistory,
+      lastRawUserText: shortSourceText,
     });
-
-    let answer;
-    let winner = null;
-    let hedgeTimer = null;
-    let attempt2Started = false;
-    let completedAttempts = 0;
-    const ac1 = new AbortController();
-    const ac2 = new AbortController();
-    const acFallback = new AbortController();
-    const turnsList = [...(useConversationHistory ? recentAudioHistory : []), { role: 'user', text: built }];
-    const tLlmStart = Date.now();
-    let firstTokenRecorded = false;
-
-    const formatFirstTokenStatus = ({ ttftMs, modelName, attemptId, fallbackTotalMs }) => {
-      const modelTag = modelName ? ` (${modelName})` : '';
-      const retryTag = attemptId === 2 ? ' (попытка #2)' : '';
-      const totalSuffix = Number.isFinite(fallbackTotalMs) ? ` (всего ${fallbackTotalMs} мс)` : '';
-      const llmPart = `LLM${modelTag} 1-й токен: ${ttftMs} мс${retryTag}${totalSuffix}`;
-      return gigaamTimings
-        ? `GigaAM v4 CUDA: ${gigaamTimings.totalMs} мс (сервер ${gigaamTimings.serverMs} мс) · ${llmPart}`
-        : llmPart;
-    };
-
-    const hedgedStream = new Promise((resolve, reject) => {
-      const startAttempt = (attemptId, controller) => {
-        llm.stream({
-          system,
-          turns: turnsList,
-          imageDataUrl,
-          signal: controller.signal,
-          onToken: (t) => {
-            if (streamSettled) return;
-            if (winner === null) {
-              winner = attemptId;
-              clearTimeout(hedgeTimer);
-              const otherAc = attemptId === 1 ? ac2 : ac1;
-              try { otherAc.abort(); } catch (_) {}
-            }
-            if (winner === attemptId) {
-              if (!firstTokenRecorded && t) {
-                firstTokenRecorded = true;
-                const ttftMs = Date.now() - tLlmStart;
-                console.log(`[llm] TTFT=${ttftMs}ms model=${llm.model} attempt=${attemptId}`);
-                send('status', { message: formatFirstTokenStatus({ ttftMs, attemptId }) });
-              }
-              rearm();
-              send('llm:token', { text: t });
-            }
-          },
-        }).then((resultText) => {
-          if (winner === null) {
-            winner = attemptId;
-            clearTimeout(hedgeTimer);
-            const otherAc = attemptId === 1 ? ac2 : ac1;
-            try { otherAc.abort(); } catch (_) {}
-          }
-          if (winner === attemptId) resolve(resultText);
-        }).catch((err) => {
-          completedAttempts++;
-          if (winner !== null && winner !== attemptId) return;
-          if (attempt2Started && completedAttempts < 2 && winner === null) return;
-          if (winner === null || winner === attemptId) reject(err);
-        });
-      };
-
-      startAttempt(1, ac1);
-      hedgeTimer = setTimeout(() => {
-        if (winner === null && !streamSettled) {
-          attempt2Started = true;
-          console.log('[llm] No response within 3s, sending hedge attempt #2...');
-          startAttempt(2, ac2);
-        }
-      }, HEDGE_TIMEOUT_MS);
-    });
-
-    try {
-      try {
-        answer = await Promise.race([hedgedStream, stalled]);
-      } catch (err) {
-        if (!settings.smart && err && err.code === 'EMPTY_RESPONSE' && winner === null) {
-          const fallbackLlm = createLLM({ ...settings, smart: true });
-          if (fallbackLlm.ready && fallbackLlm.model !== llm.model) {
-            clearTimeout(hedgeTimer);
-            try { ac1.abort(); } catch (_) {}
-            try { ac2.abort(); } catch (_) {}
-            send('status', { message: `Пустой ответ от ${llm.model} — пробую ${fallbackLlm.model}…` });
-            const tFallbackStart = Date.now();
-            rearm();
-            answer = await Promise.race([
-              fallbackLlm.stream({
-                system,
-                turns: turnsList,
-                imageDataUrl,
-                signal: acFallback.signal,
-                onToken: (t) => {
-                  if (streamSettled) return;
-                  if (!firstTokenRecorded && t) {
-                    firstTokenRecorded = true;
-                    const ttftMs = Date.now() - tFallbackStart;
-                    const fallbackTotalMs = Date.now() - tLlmStart;
-                    send('status', { message: formatFirstTokenStatus({ ttftMs, modelName: fallbackLlm.model, fallbackTotalMs }) });
-                  }
-                  rearm();
-                  send('llm:token', { text: t });
-                },
-              }),
-              stalled,
-            ]);
-          } else {
-            throw err;
-          }
-        } else {
-          throw err;
-        }
-      }
-    } finally {
-      streamSettled = true;
-      clearTimeout(watchdog);
-      clearTimeout(hedgeTimer);
-      try { ac1.abort(); } catch (_) {}
-      try { ac2.abort(); } catch (_) {}
-      try { acFallback.abort(); } catch (_) {}
-    }
-
-    if (useConversationHistory && answer) {
-      recentAudioHistory.push({ role: 'user', text: built }, { role: 'assistant', text: answer });
-      if (recentAudioHistory.length > MAX_RECENT_AUDIO_TURNS) {
-        recentAudioHistory.splice(0, recentAudioHistory.length - MAX_RECENT_AUDIO_TURNS);
-      }
-    }
-    send('llm:done', {});
   } catch (e) {
     send('llm:error', { message: e && e.message ? e.message : String(e) });
   } finally {
-    streamSettled = true;
-    state.busy = false;
+    if (isManualAudio) state.busy = false;
   }
 }
 
 // -------- IPC --------
 ipcMain.handle('settings:get', () => store.getSettings());
-ipcMain.handle('settings:set', (_e, patch) => store.setSettings(patch));
+ipcMain.handle('settings:set', (_e, patch) => {
+  const next = store.setSettings(patch);
+  const autoMode = (next.localGigaam && next.localGigaam.autoMode) || 'off';
+  if (gigaamTranscriber) gigaamTranscriber.setConfig({ autoMode });
+  send('auto:mode', { autoMode });
+  return next;
+});
+ipcMain.handle('auto:set-mode', (_e, rawMode) => {
+  const mode = ['off', 'them', 'both'].includes(rawMode) ? rawMode : 'off';
+  const next = store.setSettings({ localGigaam: { autoMode: mode } });
+  const applied = (next.localGigaam && next.localGigaam.autoMode) || mode;
+  if (gigaamTranscriber) gigaamTranscriber.setConfig({ autoMode: applied });
+  send('auto:mode', { autoMode: applied });
+  return { autoMode: applied };
+});
 
 ipcMain.handle('capture:toggle', () => {
   const targetState = !desiredCaptureState;
@@ -577,13 +807,15 @@ ipcMain.handle('cheatsheet:set', (_e, text) => setLiveCheatsheet(text));
 ipcMain.handle('transcript:clear', () => {
   transcript.splice(0, transcript.length);
   recentAudioHistory.length = 0;
+  cardContexts.clear();
+  lastAutoCardId = null;
   gigaamTranscriber?.clearAudio?.();
   return { ok: true };
 });
 
 ipcMain.on('ask', (_e, payload) => {
   if (payload && payload.mode === 'recentAudio') send('recent-audio:trigger', { source: 'cue-keyboard', ts: Date.now() });
-  if (payload) runFeature(payload.mode, payload.text);
+  if (payload) runFeature(payload.mode, payload.text, { cardId: payload.cardId });
 });
 
 ipcMain.on('mic:pcm', (_e, arrayBuffer) => { if (state.capturing) routeAudio('you', arrayBuffer); });

@@ -22,6 +22,7 @@ const DEFAULTS = {
     commitSilenceMs: 3000,
     softMaxUtteranceSec: 16.0,
     maxUtteranceSec: 23.5,
+    autoMode: 'off',
     device: 'cuda',
   },
   apiKeys: {
@@ -64,6 +65,10 @@ function load() {
 
   data.provider = 'gemini';
   data.sttProvider = 'gigaam';
+  if (!data.localGigaam) data.localGigaam = {};
+  if (!['off', 'them', 'both'].includes(data.localGigaam.autoMode)) {
+    data.localGigaam.autoMode = 'off';
+  }
 
   const envKey = (process.env.GEMINI_API_KEY || '').trim();
   if (envKey && (!data.apiKeys || !data.apiKeys.gemini)) {

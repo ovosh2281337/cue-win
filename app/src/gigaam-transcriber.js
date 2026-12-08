@@ -3,8 +3,8 @@ const path = require('path');
 const readline = require('readline');
 
 class GigaamTranscriber {
-  constructor({ pythonPath, config = {}, onStatus, onError, onMetrics = () => {}, onVad = () => {}, onInterim = () => {}, onCommitted = () => {} }) {
-    Object.assign(this, { pythonPath, config, onStatus, onError, onMetrics, onVad, onInterim, onCommitted });
+  constructor({ pythonPath, config = {}, onStatus, onError, onMetrics = () => {}, onVad = () => {}, onInterim = () => {}, onCommitted = () => {}, onAutoTurn = () => {} }) {
+    Object.assign(this, { pythonPath, config, onStatus, onError, onMetrics, onVad, onInterim, onCommitted, onAutoTurn });
     this.child = null;
     this.ready = false;
     this.stopping = false;
@@ -69,6 +69,8 @@ class GigaamTranscriber {
             this.onInterim(event);
           } else if (event.type === 'committed') {
             this.onCommitted(event);
+          } else if (event.type === 'auto_turn') {
+            this.onAutoTurn(event);
           } else if (event.type === 'result') {
             this.requests.get(event.id)?.resolve(event);
             this.requests.delete(event.id);
@@ -125,6 +127,13 @@ class GigaamTranscriber {
       });
     } finally {
       if (this.ready) this.onStatus({ status: 'ready' });
+    }
+  }
+
+  setConfig(patch) {
+    this.config = { ...(this.config || {}), ...(patch || {}) };
+    if (!this.stopping && this.child?.stdin?.writable) {
+      this.child.stdin.write(JSON.stringify({ type: 'config', ...(patch || {}) }) + '\n');
     }
   }
 
