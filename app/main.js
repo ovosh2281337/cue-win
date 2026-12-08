@@ -110,7 +110,8 @@ async function startLocalGigaam(settings) {
     onStatus: (status) => send('stt:status', { provider: 'gigaam', ...status }),
     onMetrics: (metrics) => send('stt:metrics', metrics),
     onVad: ({ channel, speaking }) => send('vad:state', { channel, speaking }),
-    onInterim: ({ channel, text }) => send('stt:interim', { channel, text }),
+    onInterim: ({ channel, text, final }) => send('stt:interim', { channel, text, final: !!final }),
+    onCommitted: ({ channel, text }) => publishTranscript(channel, text, false),
     onError: (error) => {
       send('stt:status', { provider: 'gigaam', status: 'error' });
       send('status', { message: `Ошибка GigaAM v4 CUDA: ${error.message}` });
@@ -141,15 +142,23 @@ function createWindow() {
     startY = Math.max(workArea.y, Math.min(savedSettings.windowY, workArea.y + workArea.height - 40));
   }
 
+  const windowTitle = isWindows ? 'Microsoft Edge Update' : 'cue';
   const winOptions = {
     width: W,
     height: H,
     x: startX,
     y: startY,
+    title: windowTitle,
     frame: false,
     transparent: true,
+    backgroundColor: '#00000000',
     hasShadow: false,
-    resizable: true,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    thickFrame: false,
+    roundedCorners: false,
+    show: false,
     skipTaskbar: true,
     alwaysOnTop: true,
     fullscreenable: false,
@@ -174,6 +183,7 @@ function createWindow() {
   win.setAlwaysOnTop(true, 'screen-saver', 1);
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 
+  win.setTitle(windowTitle);
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   let moveSaveTimer = null;
@@ -187,11 +197,18 @@ function createWindow() {
     }, 500);
   });
 
-  const windowTitle = isWindows ? 'Microsoft Edge Update' : 'cue';
-  win.setTitle(windowTitle);
+  if (shouldProtect && WIN_SUPPORTS_CONTENT_PROTECTION) {
+    win.on('show', () => {
+      if (win && !win.isDestroyed()) win.setContentProtection(true);
+    });
+  }
+
   win.webContents.on('did-finish-load', () => {
     win.showInactive();
-    win.setTitle(windowTitle);
+    if (shouldProtect && WIN_SUPPORTS_CONTENT_PROTECTION) {
+      // Windows clears display affinity when a show:false window transitions to shown
+      win.setContentProtection(true);
+    }
     if (isWindows && shouldProtect && !WIN_SUPPORTS_CONTENT_PROTECTION) {
       send('status', {
         message: `Внимание: Windows build ${WIN_BUILD} < 19041 не поддерживает WDA_EXCLUDEFROMCAPTURE — окно может быть видно на демке экрана.`,
@@ -263,8 +280,10 @@ async function collectRecentGigaamAudio(tTrigger = Date.now()) {
   const result = await gigaamTranscriber.recognizeRecent();
   const teacherText = result.text.trim();
   const yourText = (result.yourText || '').trim();
-  if (yourText) publishTranscript('you', yourText, true);
-  if (teacherText) publishTranscript('them', teacherText, true);
+  const newlyYou = (result.newlyYou || '').trim();
+  const newlyThem = (result.newlyThem || '').trim();
+  if (newlyYou) publishTranscript('you', newlyYou, false);
+  if (newlyThem) publishTranscript('them', newlyThem, false);
   const totalMs = Date.now() - tTrigger;
   const serverMs = result.timings?.totalRequestMs ?? 0;
   const gigaamTimings = { totalMs, serverMs };

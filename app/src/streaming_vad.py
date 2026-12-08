@@ -289,11 +289,10 @@ class HybridChannel:
                 and self.new_speech_since_polish >= MIN_REPOLISH_NEW_SAMPLES
             ):
                 self._polish_active()
-                if self.live_preview:
-                    txt = self.polished_e2e.strip()
-                    if txt and txt != self.last_interim_text:
-                        self.last_interim_text = txt
-                        events_out.append({"type": "interim", "channel": self.channel, "text": txt})
+                txt = self.polished_e2e.strip()
+                if txt and txt != self.last_interim_text:
+                    self.last_interim_text = txt
+                    events_out.append({"type": "interim", "channel": self.channel, "text": txt})
 
             # Soft-commit (after 16s at a pause), long-silence commit, or hard ceiling before 25s
             soft_cut = self.active_samples >= int(self.soft_max_utterance_s * RATE) and (
@@ -304,7 +303,11 @@ class HybridChannel:
 
             if self.active_samples > 0 and (soft_cut or silence_cut or hard_cut):
                 carry_tail = list(self.active_frames[-12:]) if (hard_cut and speaking) else []
-                self._commit_active()
+                turn = self._commit_active()
+                if turn and turn["e2e"]:
+                    events_out.append(
+                        {"type": "committed", "channel": self.channel, "text": turn["e2e"]}
+                    )
                 if carry_tail:
                     self.active_frames = carry_tail
                     self.active_samples = sum(x.numel() for x in self.active_frames)
@@ -319,6 +322,7 @@ class HybridChannel:
     def finalize_for_ctrl_enter(self, finish_mode: str = "offline") -> dict:
         t0 = time.perf_counter()
         active_polished_now = False
+        newly_committed = ""
         if self.active_samples >= MIN_SEGMENT_SAMPLES:
             if self.needs_polish:
                 active_polished_now = True
@@ -343,7 +347,9 @@ class HybridChannel:
                     self.tail_raw = ""
                 else:
                     self._polish_active()
-            self._commit_active()
+            turn = self._commit_active()
+            if turn and turn["e2e"]:
+                newly_committed = turn["e2e"]
         elif self.active_samples > 0:
             # Too short to decode (<0.18s) — clear active tail without dropping frozen_turns
             self.active_frames.clear()
@@ -364,6 +370,7 @@ class HybridChannel:
         return {
             "e2e": e2e_all,
             "raw": raw_all,
+            "newlyCommitted": newly_committed,
             "rawHints": extract_raw_diff_hints(e2e_all, raw_all),
             "audioSeconds": audio_sec,
             "ctrlEnterMs": latency_ms,
@@ -459,6 +466,8 @@ class HybridAudio:
         return {
             "text": them_res["e2e"],
             "yourText": you_res["e2e"],
+            "newlyYou": you_res.get("newlyCommitted", ""),
+            "newlyThem": them_res.get("newlyCommitted", ""),
             "rawHints": merged_hints[:6],
             "audioSeconds": round(you_s + them_s, 3),
             "yourAudioSeconds": you_s,

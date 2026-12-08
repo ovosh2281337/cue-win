@@ -3,8 +3,8 @@ const path = require('path');
 const readline = require('readline');
 
 class GigaamTranscriber {
-  constructor({ pythonPath, config = {}, onStatus, onError, onMetrics = () => {}, onVad = () => {}, onInterim = () => {} }) {
-    Object.assign(this, { pythonPath, config, onStatus, onError, onMetrics, onVad, onInterim });
+  constructor({ pythonPath, config = {}, onStatus, onError, onMetrics = () => {}, onVad = () => {}, onInterim = () => {}, onCommitted = () => {} }) {
+    Object.assign(this, { pythonPath, config, onStatus, onError, onMetrics, onVad, onInterim, onCommitted });
     this.child = null;
     this.ready = false;
     this.stopping = false;
@@ -67,6 +67,8 @@ class GigaamTranscriber {
             this.onVad(event);
           } else if (event.type === 'interim') {
             this.onInterim(event);
+          } else if (event.type === 'committed') {
+            this.onCommitted(event);
           } else if (event.type === 'result') {
             this.requests.get(event.id)?.resolve(event);
             this.requests.delete(event.id);

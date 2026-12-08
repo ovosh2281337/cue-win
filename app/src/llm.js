@@ -1,6 +1,13 @@
-// Gemini AI Studio streaming client for Cue macOS.
+// Gemini AI Studio streaming client for Cue Windows.
 
-const { GoogleGenAI } = require('@google/genai');
+let genAiModulePromise = null;
+async function getGoogleGenAI() {
+  if (!genAiModulePromise) {
+    genAiModulePromise = import('@google/genai');
+  }
+  const mod = await genAiModulePromise;
+  return mod.GoogleGenAI;
+}
 
 const CURRENT_GEMINI_DEFAULT = 'gemini-3.5-flash-lite';
 const DEAD_GEMINI_MODEL_RE = /^gemini-(1\.0|1\.5|2\.0)(?:-|$)/i;
@@ -53,6 +60,7 @@ function sanitizeTurns(turns) {
 }
 
 async function streamGemini({ apiKey, model, system, turns, imageDataUrl, maxTokens, onToken, signal }) {
+  const GoogleGenAI = await getGoogleGenAI();
   const ai = new GoogleGenAI({ apiKey });
   const contents = turns.map((t, i) => {
     const last = i === turns.length - 1;
@@ -101,7 +109,7 @@ function createLLM(settings) {
     model = envModel || CURRENT_GEMINI_DEFAULT;
   }
 
-  const configurationError = apiKey ? '' : 'Не задан Gemini API Key. Добавь его в Настройки (⌘,) или .env.';
+  const configurationError = apiKey ? '' : 'Не задан Gemini API Key. Добавь его в Настройки (Ctrl+,) или .env.';
   const ready = !configurationError && !!model;
   const maxTokens = settings && settings.smart ? 1400 : 700;
 

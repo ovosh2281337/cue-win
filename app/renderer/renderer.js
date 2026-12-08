@@ -468,7 +468,9 @@
   cue.on('listening:toggle', toggleListening);
 
   // ---- capture: mic (AudioWorklet) ---------------------------------------
-  let audioCtx = null, micStream = null, micWorklet = null;
+  const audioInputState = { mic: false, system: false };
+  const channelSpeaking = { you: false, them: false };
+  let audioCtx = null, micStream = null, micWorklet = null, micSink = null;
   async function startMic() {
     if (micStream) return;
     try {
@@ -485,21 +487,36 @@
       if (!track) {
         micStream.getTracks().forEach((t) => t.stop());
         micStream = null;
+        audioInputState.mic = false;
+        refreshReadyStatusLabel();
         showStatus('Не найден рабочий микрофон. Проверь системные настройки звука.');
         return;
       }
+      track.addEventListener('ended', () => {
+        cue.log('mic track ended');
+        audioInputState.mic = false;
+        stopMic();
+        refreshReadyStatusLabel();
+      }, { once: true });
       cue.log('mic stream started: track=' + (track.label || 'default') + ' muted=' + track.muted);
       audioCtx = new AudioContext({ sampleRate: 16000 });
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume().catch(() => {});
+      }
 
       try {
         await audioCtx.audioWorklet.addModule('audio-worklet-processor.js');
         const source = audioCtx.createMediaStreamSource(micStream);
         micWorklet = new AudioWorkletNode(audioCtx, 'cue-audio-processor');
+        micSink = audioCtx.createGain();
+        micSink.gain.value = 0;
         micWorklet.port.onmessage = (e) => {
           if (e.data?.type === 'flushed') { audioPartFlushed(e.data.id, 'you'); return; }
           cue.micPcm(e.data);
         };
         source.connect(micWorklet);
+        micWorklet.connect(micSink);
+        micSink.connect(audioCtx.destination);
       } catch (workletErr) {
         cue.log('AudioWorklet failed, using ScriptProcessor: ' + workletErr.message);
         const micNode = audioCtx.createMediaStreamSource(micStream);
@@ -520,7 +537,11 @@
         };
         micWorklet = { _legacy: true, proc: micProc, node: micNode, sink };
       }
+      audioInputState.mic = true;
+      refreshReadyStatusLabel();
     } catch (err) {
+      audioInputState.mic = false;
+      refreshReadyStatusLabel();
       const name = err && err.name;
       cue.log('mic error: ' + name + ' — ' + (err && err.message));
       if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
@@ -536,6 +557,7 @@
   }
 
   function stopMic() {
+    audioInputState.mic = false;
     if (micWorklet) {
       if (micWorklet._legacy) {
         micWorklet.proc.disconnect();
@@ -547,19 +569,23 @@
       }
       micWorklet = null;
     }
+    if (micSink) { try { micSink.disconnect(); } catch (_) {} micSink = null; }
     if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
     if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
   }
 
   // ---- capture: system/meeting audio (getDisplayMedia loopback) ----------
-  let sysStream = null, sysCtx = null, sysWorklet = null, sysStarting = false;
+  let sysStream = null, sysCtx = null, sysWorklet = null, sysSink = null, sysStarting = false;
   async function startSystemAudio() {
-    if (sysStream || sysStarting) return;
+    if (sysStream) return true;
+    if (sysStarting) return false;
     sysStarting = true;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
       cue.log('system audio unavailable: getDisplayMedia not supported');
+      audioInputState.system = false;
+      refreshReadyStatusLabel();
       sysStarting = false;
-      return;
+      return false;
     }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
@@ -572,23 +598,38 @@
       if (!tracks.length) {
         cue.log('system audio: no loopback track on this platform');
         stream.getTracks().forEach((t) => t.stop());
+        audioInputState.system = false;
+        refreshReadyStatusLabel();
         showStatus(isMac
           ? 'Системный звук (наушники) не захвачен — проверь macOS 14.4+ и «Запись экрана». Микрофон работает.'
-          : 'Системный звук не обнаружен — проверь аудиоустройство.');
-        return;
+          : 'Системный звук не обнаружен — проверь устройство воспроизведения.');
+        return false;
       }
+      tracks[0].addEventListener('ended', () => {
+        cue.log('system audio track ended');
+        audioInputState.system = false;
+        stopSystemAudio();
+        refreshReadyStatusLabel();
+      }, { once: true });
       sysStream = stream;
       sysCtx = new AudioContext({ sampleRate: 16000 });
+      if (sysCtx.state === 'suspended') {
+        await sysCtx.resume().catch(() => {});
+      }
 
       try {
         await sysCtx.audioWorklet.addModule('audio-worklet-processor.js');
         const source = sysCtx.createMediaStreamSource(new MediaStream(tracks));
         sysWorklet = new AudioWorkletNode(sysCtx, 'cue-audio-processor');
+        sysSink = sysCtx.createGain();
+        sysSink.gain.value = 0;
         sysWorklet.port.onmessage = (e) => {
           if (e.data?.type === 'flushed') { audioPartFlushed(e.data.id, 'them'); return; }
           cue.systemPcm(e.data);
         };
         source.connect(sysWorklet);
+        sysWorklet.connect(sysSink);
+        sysSink.connect(sysCtx.destination);
       } catch (workletErr) {
         cue.log('system audio AudioWorklet failed, using ScriptProcessor: ' + workletErr.message);
         const sysNode = sysCtx.createMediaStreamSource(new MediaStream(tracks));
@@ -609,17 +650,25 @@
         };
         sysWorklet = { _legacy: true, proc: sysProc, node: sysNode, sink };
       }
+      audioInputState.system = true;
+      cue.log('system audio started: label=' + (tracks[0].label || 'loopback') + ' muted=' + tracks[0].muted + ' ctx=' + sysCtx.state);
+      refreshReadyStatusLabel();
+      return true;
     } catch (err) {
+      audioInputState.system = false;
+      refreshReadyStatusLabel();
       cue.log('system audio error: ' + (err && err.message ? err.message : String(err)));
       showStatus(isMac
         ? 'Системный звук недоступен: разреши «Запись экрана» в Настройках macOS и перезапусти Cue.'
         : 'Системный звук недоступен: проверь устройство воспроизведения Windows.');
+      return false;
     } finally {
       sysStarting = false;
     }
   }
 
   function stopSystemAudio() {
+    audioInputState.system = false;
     if (sysWorklet) {
       if (sysWorklet._legacy) {
         sysWorklet.proc.disconnect();
@@ -631,6 +680,7 @@
       }
       sysWorklet = null;
     }
+    if (sysSink) { try { sysSink.disconnect(); } catch (_) {} sysSink = null; }
     if (sysCtx) { sysCtx.close().catch(() => {}); sysCtx = null; }
     if (sysStream) { sysStream.getTracks().forEach((t) => t.stop()); sysStream = null; }
   }
@@ -680,6 +730,7 @@
   // ---- transcript history sidebar ----------------------------------------
   let sidebarOpen = false;
   const tsLastRow = { you: null, them: null };
+  const tsInterimRow = { you: null, them: null };
   const tsRowTimer = { you: null, them: null };
   const TS_SENTENCE_GAP_MS = 10000;
 
@@ -710,11 +761,42 @@
   const closeSidebarBtn = document.getElementById('close-sidebar-btn');
   if (closeSidebarBtn) closeSidebarBtn.addEventListener('click', hideSidebar);
 
+  function updateTranscriptInterim(channel, text) {
+    const list = document.getElementById('ts-list');
+    if (!list) return;
+    const ph = list.querySelector('.ts-placeholder');
+    if (ph) ph.remove();
+
+    let row = tsInterimRow[channel];
+    if (!row || !row.isConnected) {
+      row = document.createElement('div');
+      row.className = 'ts-turn ts-' + channel + ' ts-interim';
+      const chLabel = document.createElement('span');
+      chLabel.className = 'ts-channel';
+      chLabel.textContent = channel === 'them' ? 'Собеседник' : 'Я';
+      const txt = document.createElement('span');
+      txt.className = 'ts-text';
+      row.append(chLabel, txt);
+      list.appendChild(row);
+      tsInterimRow[channel] = row;
+    } else if (list.lastElementChild !== row) {
+      list.appendChild(row);
+    }
+    const txtEl = row.querySelector('.ts-text');
+    if (txtEl) txtEl.textContent = text;
+    list.scrollTop = list.scrollHeight;
+  }
+
   function appendTranscriptHistoryTurn(channel, text) {
     const list = document.getElementById('ts-list');
     if (!list) return;
     const ph = list.querySelector('.ts-placeholder');
     if (ph) ph.remove();
+
+    if (tsInterimRow[channel]) {
+      tsInterimRow[channel].remove();
+      tsInterimRow[channel] = null;
+    }
 
     const existingRow = tsLastRow[channel];
     if (existingRow && existingRow.isConnected) {
@@ -747,6 +829,8 @@
     if (list) list.innerHTML = '<div class="ts-placeholder">Здесь появится распознанная речь во время записи.</div>';
     tsLastRow.you = null;
     tsLastRow.them = null;
+    tsInterimRow.you = null;
+    tsInterimRow.them = null;
     clearTimeout(tsRowTimer.you);
     clearTimeout(tsRowTimer.them);
   }
@@ -763,6 +847,8 @@
 
   // ---- events from main --------------------------------------------------
   cue.on('capture:state', ({ active }) => {
+    channelSpeaking.you = false;
+    channelSpeaking.them = false;
     setLiveDotState(active ? 'idle' : 'off');
     $('#stop-btn').classList.toggle('active', active);
     composer.classList.toggle('listening', active);
@@ -779,6 +865,15 @@
 
   const engineLabel = isMac ? 'GigaAM v4 MLX' : 'GigaAM v4 CUDA';
 
+  function refreshReadyStatusLabel() {
+    if (sttState !== 'local') return;
+    let sourcesTag = '';
+    if (audioInputState.mic && audioInputState.system) sourcesTag = ' · мик + система';
+    else if (audioInputState.mic) sourcesTag = ' · только мик';
+    else if (audioInputState.system) sourcesTag = ' · только система';
+    updateSttLabel(`${engineLabel}${sourcesTag} · ${HOTKEYS.audio}`, 'local');
+  }
+
   cue.on('stt:status', ({ status, message }) => {
     cue.log(`[stt] ${status} ${message || ''}`);
     if (status === 'loading') {
@@ -790,8 +885,8 @@
     }
     if (status === 'ready') {
       sttState = 'local';
-      setLiveDotState('idle');
-      updateSttLabel(`${engineLabel} готов · ${HOTKEYS.audio} для ответа`, 'local');
+      setLiveDotState((channelSpeaking.you || channelSpeaking.them) ? 'speaking' : 'idle');
+      refreshReadyStatusLabel();
       return;
     }
     if (status === 'transcribing') {
@@ -808,15 +903,24 @@
     }
     if (status === 'off' || status === 'error') {
       sttState = status === 'error' ? 'error' : 'disconnected';
+      channelSpeaking.you = false;
+      channelSpeaking.them = false;
       $('#stop-btn').classList.remove('active');
       setLiveDotState('off');
       updateSttLabel(status === 'error' ? `Ошибка ${engineLabel}` : `Запись выкл · ${HOTKEYS.rec}`, sttState);
     }
   });
 
-  cue.on('vad:state', ({ speaking }) => {
+  cue.on('vad:state', ({ channel, speaking }) => {
+    if (channel === 'you' || channel === 'them') channelSpeaking[channel] = !!speaking;
     if (sttState === 'loading' || sttState === 'stopping') return;
-    setLiveDotState(speaking ? 'speaking' : 'idle');
+    setLiveDotState((channelSpeaking.you || channelSpeaking.them) ? 'speaking' : 'idle');
+  });
+
+  cue.on('stt:interim', ({ channel, text }) => {
+    const clean = (text || '').trim();
+    if (!clean || clean.length < 2 || /^[?!.,;:\-…]+$/.test(clean)) return;
+    if (channel === 'you' || channel === 'them') updateTranscriptInterim(channel, clean);
   });
 
   cue.on('llm:start', ({ userBubble, small, source }) => {
@@ -1131,7 +1235,9 @@
       updateSttLabel(`Запускаю запись и ${engineLabel}…`, 'loading');
       cue.notifyAutoCaptureReady();
     } else {
+      sttState = 'local';
       updateSttLabel(`${engineLabel} готов · ${HOTKEYS.audio} для ответа`, 'local');
+      refreshReadyStatusLabel();
     }
   })();
 })();
