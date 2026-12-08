@@ -1,4 +1,4 @@
-// Minimal JSON settings store for Cue Windows (GigaAM v4 CUDA + Gemini 3.5 Flash-Lite).
+// Minimal JSON settings store for Cue Windows (GigaAM v4 CUDA + Gemini / OpenAI-compatible LLM).
 const fs = require('fs');
 const path = require('path');
 const { app } = require('electron');
@@ -6,6 +6,9 @@ const { app } = require('electron');
 const FILE = path.join(app.getPath('userData'), 'cue-data.json');
 const MAX_AI_RULES_CHARS = 2000;
 const DEFAULT_GEMINI_MODEL = (process.env.GEMINI_MODEL || '').trim() || 'gemini-3.5-flash-lite';
+const DEFAULT_OPENAI_BASE_URL = (process.env.OPENAI_BASE_URL || '').trim() || 'https://api.openai.com/v1';
+const DEFAULT_OPENAI_MODEL = (process.env.OPENAI_MODEL || '').trim() || 'gpt-4o-mini';
+const VALID_PROVIDERS = new Set(['gemini', 'openai']);
 
 const DEFAULTS = {
   provider: 'gemini',
@@ -27,7 +30,9 @@ const DEFAULTS = {
   },
   apiKeys: {
     gemini: '',
+    openai: '',
   },
+  openaiBaseUrl: DEFAULT_OPENAI_BASE_URL,
   aiRules: '',
   windowX: null,
   windowY: null,
@@ -35,6 +40,10 @@ const DEFAULTS = {
     gemini: {
       fast: DEFAULT_GEMINI_MODEL,
       smart: DEFAULT_GEMINI_MODEL,
+    },
+    openai: {
+      fast: DEFAULT_OPENAI_MODEL,
+      smart: DEFAULT_OPENAI_MODEL,
     },
   },
 };
@@ -55,29 +64,62 @@ function deepMerge(base, over) {
   return out;
 }
 
+function normalizeProvider(raw) {
+  const v = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return VALID_PROVIDERS.has(v) ? v : 'gemini';
+}
+
 function load() {
   if (data) return data;
+  let hadSavedFile = false;
   try {
-    data = deepMerge(DEFAULTS, JSON.parse(fs.readFileSync(FILE, 'utf8')));
+    const parsed = JSON.parse(fs.readFileSync(FILE, 'utf8'));
+    hadSavedFile = true;
+    data = deepMerge(DEFAULTS, parsed);
   } catch {
     data = deepMerge(DEFAULTS, {});
   }
 
-  data.provider = 'gemini';
+  const envProvider = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
+  if (!hadSavedFile && VALID_PROVIDERS.has(envProvider)) {
+    data.provider = envProvider;
+  } else {
+    data.provider = normalizeProvider(data.provider);
+  }
   data.sttProvider = 'gigaam';
   if (!data.localGigaam) data.localGigaam = {};
   if (!['off', 'them', 'both'].includes(data.localGigaam.autoMode)) {
     data.localGigaam.autoMode = 'off';
   }
+  if (!data.apiKeys) data.apiKeys = { gemini: '', openai: '' };
+  if (!data.models) data.models = deepMerge(DEFAULTS.models, {});
+  if (!data.models.gemini) data.models.gemini = { fast: DEFAULT_GEMINI_MODEL, smart: DEFAULT_GEMINI_MODEL };
+  if (!data.models.openai) data.models.openai = { fast: DEFAULT_OPENAI_MODEL, smart: DEFAULT_OPENAI_MODEL };
 
-  const envKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (envKey && (!data.apiKeys || !data.apiKeys.gemini)) {
-    data.apiKeys = { ...(data.apiKeys || {}), gemini: envKey };
+  const envGeminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (envGeminiKey && !data.apiKeys.gemini) {
+    data.apiKeys.gemini = envGeminiKey;
   }
-  const envModel = (process.env.GEMINI_MODEL || '').trim();
-  if (envModel && data.models && data.models.gemini) {
-    if (!data.models.gemini.fast) data.models.gemini.fast = envModel;
-    if (!data.models.gemini.smart) data.models.gemini.smart = envModel;
+  const envGeminiModel = (process.env.GEMINI_MODEL || '').trim();
+  if (envGeminiModel) {
+    if (!data.models.gemini.fast) data.models.gemini.fast = envGeminiModel;
+    if (!data.models.gemini.smart) data.models.gemini.smart = envGeminiModel;
+  }
+
+  const envOpenAiKey = (process.env.OPENAI_API_KEY || '').trim();
+  if (envOpenAiKey && !data.apiKeys.openai) {
+    data.apiKeys.openai = envOpenAiKey;
+  }
+  const envOpenAiBaseUrl = (process.env.OPENAI_BASE_URL || '').trim();
+  if (!data.openaiBaseUrl || !String(data.openaiBaseUrl).trim()) {
+    data.openaiBaseUrl = envOpenAiBaseUrl || DEFAULT_OPENAI_BASE_URL;
+  } else {
+    data.openaiBaseUrl = String(data.openaiBaseUrl).trim();
+  }
+  const envOpenAiModel = (process.env.OPENAI_MODEL || '').trim();
+  if (envOpenAiModel) {
+    if (!data.models.openai.fast) data.models.openai.fast = envOpenAiModel;
+    if (!data.models.openai.smart) data.models.openai.smart = envOpenAiModel;
   }
 
   return data;
@@ -93,14 +135,21 @@ function save() {
 module.exports = {
   MAX_AI_RULES_CHARS,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
   getSettings() {
     return load();
   },
   setSettings(patch) {
     load();
     data = deepMerge(data, patch || {});
-    data.provider = 'gemini';
+    data.provider = normalizeProvider(data.provider);
     data.sttProvider = 'gigaam';
+    if (typeof data.openaiBaseUrl === 'string') {
+      data.openaiBaseUrl = data.openaiBaseUrl.trim() || DEFAULT_OPENAI_BASE_URL;
+    } else {
+      data.openaiBaseUrl = DEFAULT_OPENAI_BASE_URL;
+    }
     save();
     return data;
   },

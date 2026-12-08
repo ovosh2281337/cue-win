@@ -391,7 +391,7 @@ async function streamQuestionCard({
     send('llm:error', {
       cardId,
       turnId,
-      message: llm.configurationError || 'Добавь Gemini API Key в Настройках (Ctrl+,).',
+      message: llm.configurationError || 'Добавь API Key в Настройках (Ctrl+,).',
     });
     return;
   }
@@ -434,7 +434,7 @@ async function streamQuestionCard({
         signal: controller.signal,
         onRetry: ({ nextAttempt, maxAttempts }) => {
           if (!streamSettled && (winner === null || winner === attemptId)) {
-            send('status', { message: `Gemini 503 — автоповтор ${nextAttempt}/${maxAttempts}…` });
+            send('status', { message: `${llm.providerLabel || 'LLM'} 503 — автоповтор ${nextAttempt}/${maxAttempts}…` });
           }
         },
         onToken: (t) => {
@@ -563,7 +563,7 @@ async function handleAutoTurn(ev) {
 
   const llm = createLLM(settings);
   if (!llm.ready) {
-    send('status', { message: 'Авто-режим: укажи Gemini API Key в Настройках (Ctrl+,).' });
+    send('status', { message: `Авто-режим: ${llm.configurationError || 'укажи API Key в Настройках (Ctrl+,).'}` });
     return;
   }
 
@@ -632,7 +632,7 @@ async function handleAutoTurn(ev) {
     : `${imageDataUrl ? 'Авто (экран + звук · ' + channelHeader + ')' : channelHeader}:\n${text}`;
   const statusPrefix = `Smart Turn ${ev.smartTurnMs || 0} мс · GigaAM ${ev.asrMs || 0} мс · Decisions ${decision.ms} мс`;
 
-  send('status', { message: `${statusPrefix} · жду Gemini…` });
+  send('status', { message: `${statusPrefix} · жду ${llm.providerLabel || 'LLM'}…` });
   lastAutoCardId = cardId;
 
   void streamQuestionCard({

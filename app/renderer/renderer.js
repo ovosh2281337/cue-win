@@ -449,11 +449,11 @@
     card.id = 'hotkey-help-card';
 
     const items = [
-      [HOTKEYS.audio, 'Ответить по звуку', 'Речь из наушников + микрофона → Gemini'],
+      [HOTKEYS.audio, 'Ответить по звуку', 'Речь из наушников + микрофона → LLM'],
       [HOTKEYS.screen, 'С экрана', 'Скриншот + речь, код или задача'],
       [HOTKEYS.rec, 'Запись звука', 'Включить / поставить на паузу'],
       [HOTKEYS.hide, 'Скрыть окно', 'Свернуть / развернуть панель'],
-      [HOTKEYS.settings, 'Настройки', 'API ключ, шпаргалка, правила'],
+      [HOTKEYS.settings, 'Настройки', 'API ключ, модель, шпаргалка, правила'],
       [HOTKEYS.quit, 'Выход', 'Полностью закрыть Cue']
     ];
 
@@ -464,7 +464,7 @@
     const currentAuto = (settings && settings.localGigaam && settings.localGigaam.autoMode) || 'off';
     const subHint = currentAuto === 'off'
       ? 'и запись запускаются автоматически. Жми клавишу вручную или включи «Авто» вверху.'
-      : 'и запись работают с Авто-режимом (Smart Turn v3 + Gemini Decisions). Ручной Ctrl+↵ тоже доступен.';
+      : 'и запись работают с Авто-режимом (Smart Turn v3 + Decisions). Ручной Ctrl+↵ тоже доступен.';
 
     card.innerHTML =
       '<div class="hk-card-head">' +
@@ -473,15 +473,15 @@
       '<p class="hk-card-sub">' + (isMac ? 'GigaAM v4 MLX ' : 'GigaAM v4 CUDA ') + subHint + '</p>' +
       `<div class="hk-grid">${gridHtml}</div>`;
 
-    const hasGeminiKey = !!(settings && settings.apiKeys && settings.apiKeys.gemini && settings.apiKeys.gemini.trim());
-    if (!hasGeminiKey) {
+    const meta = getActiveProviderMeta(settings);
+    if (!meta.isReady) {
       const warn = document.createElement('div');
       warn.className = 'hk-warn';
       const txt = document.createElement('span');
-      txt.textContent = 'Не задан Gemini API ключ — вставь его в Настройки или .env';
+      txt.textContent = meta.warnText;
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.textContent = 'Указать ключ';
+      btn.textContent = 'Настроить API';
       btn.addEventListener('click', () => openSettings('keys'));
       warn.append(txt, btn);
       card.appendChild(warn);
@@ -551,14 +551,76 @@
     }
   }
 
+  function parseHttpUrl(raw) {
+    try {
+      const u = new URL(String(raw || '').trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      return u;
+    } catch {
+      return null;
+    }
+  }
+
+  function isLocalUrl(raw) {
+    const u = parseHttpUrl(raw);
+    if (!u) return false;
+    const h = u.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h === '0.0.0.0';
+  }
+
+  function getActiveProviderMeta(cfg) {
+    const provider = cfg && cfg.provider === 'openai' ? 'openai' : 'gemini';
+    if (provider === 'openai') {
+      const baseUrl = (cfg && cfg.openaiBaseUrl ? String(cfg.openaiBaseUrl).trim() : '') || 'https://api.openai.com/v1';
+      const parsedUrl = parseHttpUrl(baseUrl);
+      const local = isLocalUrl(baseUrl);
+      const key = (cfg && cfg.apiKeys && cfg.apiKeys.openai ? String(cfg.apiKeys.openai).trim() : '');
+      const model = (cfg && cfg.models && cfg.models.openai && cfg.models.openai.fast ? String(cfg.models.openai.fast).trim() : '') || 'gpt-4o-mini';
+      const host = parsedUrl ? parsedUrl.host : '';
+      if (!parsedUrl) {
+        return {
+          provider, model, baseUrl, host, isReady: false,
+          badgeText: `${model} · проверь URL`,
+          warnText: 'Некорректный Base URL для OpenAI-совместимого API — проверь в Настройках',
+          tooltip: 'OpenAI-совместимый API (ошибка URL) · Настройки (Ctrl+,)',
+        };
+      }
+      if (!key && !local) {
+        return {
+          provider, model, baseUrl, host, isReady: false,
+          badgeText: `${model} · нет ключа`,
+          warnText: 'Не задан API ключ для OpenAI-совместимого API — вставь его в Настройки или .env',
+          tooltip: `OpenAI API (${host}) · нет ключа · Настройки (Ctrl+,)`,
+        };
+      }
+      return {
+        provider, model, baseUrl, host, isReady: true,
+        badgeText: model,
+        warnText: '',
+        tooltip: `OpenAI API (${host}) · ${model} · Настройки (Ctrl+,)`,
+      };
+    }
+
+    const model = (cfg && cfg.models && cfg.models.gemini && cfg.models.gemini.fast ? String(cfg.models.gemini.fast).trim() : '') || 'gemini-3.5-flash-lite';
+    const hasKey = !!(cfg && cfg.apiKeys && cfg.apiKeys.gemini && String(cfg.apiKeys.gemini).trim());
+    return {
+      provider: 'gemini', model, baseUrl: '', host: 'Gemini', isReady: hasKey,
+      badgeText: hasKey ? model : `${model} · нет ключа`,
+      warnText: 'Не задан Gemini API ключ — вставь его в Настройки или .env',
+      tooltip: `Gemini API · ${model} · Настройки (Ctrl+,)`,
+    };
+  }
+
   function updateModelBadge() {
     const chip = $('#model-chip');
     const label = $('#model-chip-label');
     if (!settings) return;
-    const model = (settings.models && settings.models.gemini && settings.models.gemini.fast) || 'gemini-3.5-flash-lite';
-    const hasKey = !!(settings.apiKeys && settings.apiKeys.gemini && settings.apiKeys.gemini.trim());
-    if (label) label.textContent = hasKey ? model : `${model} · нет ключа`;
-    if (chip) chip.classList.toggle('missing-key', !hasKey);
+    const meta = getActiveProviderMeta(settings);
+    if (label) label.textContent = meta.badgeText;
+    if (chip) {
+      chip.classList.toggle('missing-key', !meta.isReady);
+      chip.title = meta.tooltip;
+    }
   }
 
   function updateAutoModeUI(mode) {
@@ -1325,33 +1387,106 @@
     updateContextBadge();
   }
 
+  let draftProvider = 'gemini';
+  const PRESET_DEFAULT_MODELS = new Set([
+    '',
+    'gpt-4o-mini',
+    'openai/gpt-4o-mini',
+    'deepseek-chat',
+    'llama-3.3-70b-versatile',
+    'qwen2.5:14b',
+  ]);
+
+  function syncOpenAiPresetHighlight() {
+    const currentUrl = ($('#openai-base-url')?.value || '').trim().replace(/\/+$/, '').toLowerCase();
+    document.querySelectorAll('#provider-openai-fields .s-preset-btn').forEach((btn) => {
+      const presetUrl = (btn.dataset.url || '').replace(/\/+$/, '').toLowerCase();
+      btn.classList.toggle('active', !!currentUrl && currentUrl === presetUrl);
+    });
+  }
+
+  function refreshKeysStatus() {
+    const statusEl = $('#s-status');
+    if (!statusEl) return;
+    if (draftProvider === 'openai') {
+      const baseUrl = ($('#openai-base-url')?.value || '').trim() || 'https://api.openai.com/v1';
+      const parsed = parseHttpUrl(baseUrl);
+      const key = ($('#key-openai')?.value || '').trim();
+      const model = ($('#model-openai')?.value || '').trim() || 'gpt-4o-mini';
+      if (!parsed) {
+        statusEl.textContent = 'Укажи корректный Base URL (начинается с http:// или https://)';
+        return;
+      }
+      const local = isLocalUrl(baseUrl);
+      if (!key && !local) {
+        statusEl.textContent = `Укажи API ключ для ${parsed.host} (или используй локальный http://localhost:…/v1)`;
+        return;
+      }
+      statusEl.textContent = `Готово · OpenAI API (${model} · ${parsed.host})`;
+      return;
+    }
+
+    const hasKey = !!($('#key-gemini')?.value || '').trim();
+    const model = ($('#model-gemini')?.value || '').trim() || 'gemini-3.5-flash-lite';
+    statusEl.textContent = hasKey
+      ? `Готово · Gemini (${model})`
+      : 'Укажи Gemini API ключ из aistudio.google.com/apikey';
+  }
+
+  function applyProviderFormVisibility(provider) {
+    draftProvider = provider === 'openai' ? 'openai' : 'gemini';
+    document.querySelectorAll('#provider-seg .s-seg-btn').forEach((btn) => {
+      const on = btn.dataset.provider === draftProvider;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', String(on));
+    });
+    const gemFields = $('#provider-gemini-fields');
+    const oaiFields = $('#provider-openai-fields');
+    if (gemFields) gemFields.classList.toggle('hidden', draftProvider !== 'gemini');
+    if (oaiFields) oaiFields.classList.toggle('hidden', draftProvider !== 'openai');
+    syncOpenAiPresetHighlight();
+    refreshKeysStatus();
+  }
+
   function fillSettings() {
     if (!settings) return;
     $('#key-gemini').value = (settings.apiKeys && settings.apiKeys.gemini) || '';
-    const m = (settings.models && settings.models.gemini) || { fast: 'gemini-3.5-flash-lite' };
-    $('#model-gemini').value = m.fast || 'gemini-3.5-flash-lite';
+    const mg = (settings.models && settings.models.gemini) || { fast: 'gemini-3.5-flash-lite' };
+    $('#model-gemini').value = mg.fast || 'gemini-3.5-flash-lite';
+
+    $('#openai-base-url').value = settings.openaiBaseUrl || 'https://api.openai.com/v1';
+    $('#openai-base-url').removeAttribute('aria-invalid');
+    $('#key-openai').value = (settings.apiKeys && settings.apiKeys.openai) || '';
+    const mo = (settings.models && settings.models.openai) || { fast: 'gpt-4o-mini' };
+    $('#model-openai').value = mo.fast || 'gpt-4o-mini';
+
     $('#gigaam-python').value = (settings.localGigaam && settings.localGigaam.pythonPath) || '';
     $('#ai-rules').value = settings.aiRules || '';
     updateAiRulesCounter();
     const autoMode = (settings.localGigaam && settings.localGigaam.autoMode) || 'off';
     updateAutoModeUI(autoMode);
-    const hasKey = !!$('#key-gemini').value.trim();
-    $('#s-status').textContent = hasKey
-      ? `Готово · Gemini (${$('#model-gemini').value || 'gemini-3.5-flash-lite'})`
-      : 'Укажи Gemini API ключ из aistudio.google.com/apikey';
+    applyProviderFormVisibility(settings.provider || 'gemini');
   }
 
   async function saveSettings() {
     if (!settings) return true;
     const geminiKey = $('#key-gemini').value.trim();
     const geminiModel = $('#model-gemini').value.trim() || 'gemini-3.5-flash-lite';
+    const openaiBaseUrl = $('#openai-base-url').value.trim() || 'https://api.openai.com/v1';
+    const openaiKey = $('#key-openai').value.trim();
+    const openaiModel = $('#model-openai').value.trim() || 'gpt-4o-mini';
     const pyPath = $('#gigaam-python').value.trim();
     const aiRules = $('#ai-rules').value.trim();
 
-    settings.provider = 'gemini';
+    settings.provider = draftProvider === 'openai' ? 'openai' : 'gemini';
     settings.sttProvider = 'gigaam';
-    settings.apiKeys = { ...(settings.apiKeys || {}), gemini: geminiKey };
-    settings.models = { ...(settings.models || {}), gemini: { fast: geminiModel, smart: geminiModel } };
+    settings.openaiBaseUrl = openaiBaseUrl;
+    settings.apiKeys = { ...(settings.apiKeys || {}), gemini: geminiKey, openai: openaiKey };
+    settings.models = {
+      ...(settings.models || {}),
+      gemini: { fast: geminiModel, smart: geminiModel },
+      openai: { fast: openaiModel, smart: openaiModel },
+    };
     settings.localGigaam = { ...(settings.localGigaam || {}), pythonPath: pyPath };
     settings.aiRules = aiRules;
 
@@ -1388,15 +1523,65 @@
     });
   });
 
-  const toggleKeyBtn = $('#toggle-key-vis');
-  if (toggleKeyBtn) {
-    toggleKeyBtn.addEventListener('click', () => {
-      const inp = $('#key-gemini');
-      const hidden = inp.type === 'password';
-      inp.type = hidden ? 'text' : 'password';
-      toggleKeyBtn.textContent = hidden ? 'Скрыть' : 'Показать';
+  document.querySelectorAll('#provider-seg .s-seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyProviderFormVisibility(btn.dataset.provider);
+    });
+  });
+
+  document.querySelectorAll('#provider-openai-fields .s-preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const urlInput = $('#openai-base-url');
+      const modelInput = $('#model-openai');
+      if (urlInput && btn.dataset.url) {
+        urlInput.value = btn.dataset.url;
+        urlInput.removeAttribute('aria-invalid');
+      }
+      if (modelInput && btn.dataset.model) {
+        const curModel = modelInput.value.trim();
+        if (PRESET_DEFAULT_MODELS.has(curModel)) {
+          modelInput.value = btn.dataset.model;
+        }
+      }
+      syncOpenAiPresetHighlight();
+      refreshKeysStatus();
+    });
+  });
+
+  const openAiUrlInput = $('#openai-base-url');
+  if (openAiUrlInput) {
+    openAiUrlInput.addEventListener('input', () => {
+      openAiUrlInput.removeAttribute('aria-invalid');
+      syncOpenAiPresetHighlight();
+      refreshKeysStatus();
+    });
+    openAiUrlInput.addEventListener('blur', () => {
+      const val = openAiUrlInput.value.trim();
+      if (val && !parseHttpUrl(val)) openAiUrlInput.setAttribute('aria-invalid', 'true');
+      else openAiUrlInput.removeAttribute('aria-invalid');
+      refreshKeysStatus();
     });
   }
+
+  ['#key-gemini', '#model-gemini', '#key-openai', '#model-openai'].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.addEventListener('input', refreshKeysStatus);
+  });
+
+  function wirePasswordToggle(btnSel, inputSel) {
+    const btn = $(btnSel);
+    if (!btn) return;
+    btn.addEventListener('click', () => {
+      const inp = $(inputSel);
+      if (!inp) return;
+      const reveal = inp.type === 'password';
+      inp.type = reveal ? 'text' : 'password';
+      btn.textContent = reveal ? 'Скрыть' : 'Показать';
+      btn.setAttribute('aria-pressed', String(reveal));
+    });
+  }
+  wirePasswordToggle('#toggle-key-vis', '#key-gemini');
+  wirePasswordToggle('#toggle-openai-key-vis', '#key-openai');
 
   const csPasteBtn = $('#cs-paste-btn');
   if (csPasteBtn) {

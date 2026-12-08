@@ -49,7 +49,7 @@
               <span class="auto-dot" aria-hidden="true"></span>
               <span id="auto-mode-label">Авто: Выкл</span>
             </button>
-            <button id="model-chip" class="model-chip" type="button" title="Настройки Gemini API (Ctrl+,)">
+            <button id="model-chip" class="model-chip" type="button" title="Настройки API и модели (Ctrl+,)">
               <span class="model-dot" aria-hidden="true"></span>
               <span id="model-chip-label">gemini-3.5-flash-lite</span>
             </button>
@@ -64,7 +64,7 @@
             <!-- Action buttons with explicit hotkeys -->
             <div id="action-row" aria-label="Быстрые действия">
               <button class="act act-primary" data-mode="recentAudio" type="button"
-                title="Отправить распознанную речь в Gemini">
+                title="Отправить распознанную речь в LLM">
                 <span class="ic"></span>
                 <span>По звуку</span>
                 <kbd class="kbd-btn" id="assist-shortcut-hint">Ctrl+↵</kbd>
@@ -140,29 +140,67 @@
       </div>
 
       <div class="s-tabs" role="tablist">
-        <button class="s-tab on" data-tab="keys" type="button" role="tab" aria-selected="true">Gemini API</button>
+        <button class="s-tab on" data-tab="keys" type="button" role="tab" aria-selected="true">API и модель</button>
         <button class="s-tab" data-tab="cheatsheet" type="button" role="tab" aria-selected="false">Шпаргалка</button>
         <button class="s-tab" data-tab="audio" type="button" role="tab" aria-selected="false">Аудио CUDA</button>
         <button class="s-tab" data-tab="style" type="button" role="tab" aria-selected="false">Стиль</button>
       </div>
 
-      <!-- Tab: Gemini API -->
+      <!-- Tab: API & Model -->
       <div class="s-body s-tab-pane" data-pane="keys">
-        <label class="s-label" for="key-gemini">Google AI Studio API Key <span class="s-hint">хранится локально · можно задать в .env</span></label>
-        <div class="s-field">
-          <input id="key-gemini" type="password" placeholder="AIza..." autocomplete="off" spellcheck="false" />
-          <button id="toggle-key-vis" class="s-action" type="button">Показать</button>
-        </div>
-        <div class="s-note">
-          Получить ключ можно на <strong>aistudio.google.com/apikey</strong>. Cue ходит напрямую в Google Gemini API без сторонних прокси.
+        <label class="s-label" id="provider-label">Провайдер LLM</label>
+        <div class="s-seg" id="provider-seg" role="radiogroup" aria-labelledby="provider-label">
+          <button type="button" class="s-seg-btn active" role="radio" aria-checked="true" data-provider="gemini">Gemini API</button>
+          <button type="button" class="s-seg-btn" role="radio" aria-checked="false" data-provider="openai">OpenAI-совместимый</button>
         </div>
 
-        <label class="s-label" for="model-gemini">Модель Gemini <span class="s-hint">по умолчанию gemini-3.5-flash-lite</span></label>
-        <div class="s-field">
-          <input id="model-gemini" type="text" placeholder="gemini-3.5-flash-lite" autocomplete="off" spellcheck="false" />
+        <div id="provider-gemini-fields" class="s-provider-fields">
+          <label class="s-label" for="key-gemini">Google AI Studio API Key <span class="s-hint">хранится локально · можно задать в .env</span></label>
+          <div class="s-field">
+            <input id="key-gemini" type="password" placeholder="AIza..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="gemini-key-note" />
+            <button id="toggle-key-vis" class="s-action" type="button" aria-pressed="false">Показать</button>
+          </div>
+
+          <label class="s-label" for="model-gemini">Модель Gemini <span class="s-hint">по умолчанию gemini-3.5-flash-lite</span></label>
+          <div class="s-field">
+            <input id="model-gemini" type="text" placeholder="gemini-3.5-flash-lite" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+
+          <div class="s-note" id="gemini-key-note">
+            Получить ключ можно на <strong>aistudio.google.com/apikey</strong>. Cue ходит напрямую в Google Gemini API без сторонних прокси.
+          </div>
         </div>
 
-        <div class="s-status" id="s-status"></div>
+        <div id="provider-openai-fields" class="s-provider-fields hidden">
+          <label class="s-label" for="openai-base-url">Base URL <span class="s-hint">OpenAI-совместимый endpoint</span></label>
+          <div class="s-field">
+            <input id="openai-base-url" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="openai-note" />
+          </div>
+          <div class="s-presets" aria-label="Быстрые пресеты провайдеров">
+            <button type="button" class="s-preset-btn" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
+            <button type="button" class="s-preset-btn" data-url="https://openrouter.ai/api/v1" data-model="openai/gpt-4o-mini">OpenRouter</button>
+            <button type="button" class="s-preset-btn" data-url="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+            <button type="button" class="s-preset-btn" data-url="https://api.groq.com/openai/v1" data-model="llama-3.3-70b-versatile">Groq</button>
+            <button type="button" class="s-preset-btn" data-url="http://localhost:11434/v1" data-model="qwen2.5:14b">Ollama</button>
+          </div>
+
+          <label class="s-label" for="key-openai">API Key <span class="s-hint">для localhost / Ollama можно оставить пустым</span></label>
+          <div class="s-field">
+            <input id="key-openai" type="password" placeholder="sk-..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            <button id="toggle-openai-key-vis" class="s-action" type="button" aria-pressed="false">Показать</button>
+          </div>
+
+          <label class="s-label" for="model-openai">Модель <span class="s-hint">любой ID модели провайдера</span></label>
+          <div class="s-field">
+            <input id="model-openai" type="text" placeholder="gpt-4o-mini" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+
+          <div class="s-note" id="openai-note">
+            Работает с любым OpenAI-совместимым API (<code>/chat/completions</code>, стриминг и скриншоты): OpenAI, OpenRouter, DeepSeek, Groq, ProxyAPI, vLLM, Ollama, LM Studio.
+          </div>
+        </div>
+
+        <div class="s-status" id="s-status" role="status" aria-live="polite"></div>
       </div>
 
       <!-- Tab: Cheatsheet / Context -->
