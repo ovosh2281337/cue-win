@@ -39,25 +39,32 @@
 | `Ctrl+,` | Открыть настройки (`Gemini API`, `Шпаргалка`, `Аудио CUDA`, `Стиль`) |
 | `Ctrl+Shift+X` | Выйти из Cue |
 
+## Что должно быть установлено заранее
+
+Перед клонированием на чистой Windows должны быть:
+- **Видеокарта NVIDIA с поддержкой CUDA** и актуальный **драйвер NVIDIA** (с поддержкой CUDA 12.8+), **Windows 10 (build 19041+) / Windows 11**.
+- **Базовые утилиты (`uv`, `git`, `Node.js` с `npm`, `ffmpeg`)** — одной командой в PowerShell:
+  ```powershell
+  winget install astral-sh.uv Git.Git OpenJS.NodeJS.LTS Gyan.FFmpeg
+  ```
+  *(Перезапускать терминал обычно не нужно — `setup-win.ps1` сам подтягивает обновлённый `PATH` из реестра, но при проблемах достаточно открыть новое окно PowerShell.)*
+- **Gemini API ключ** с **https://aistudio.google.com/apikey**.
+- **Интернет и свободное место при первой установке** — скачается ~2,5+ ГБ (CUDA PyTorch, веса `v4_rnnt` + Silero VAD и Electron).
+
+**НЕ нужно ставить заранее:** Python 3.12 (скачает `uv` внутри `.venv`), весь CUDA Toolkit (рантаймы ставит PyTorch в `.venv`), виртуальные аудиокабели (VB-Audio Cable и т. п.), локальные прокси.
+
 ## Установка на Windows (один раз)
 
-Нужна видеокарта **NVIDIA с поддержкой CUDA** и **Windows 10 (build 19041+) / Windows 11**.
-
-1. Установи `uv`, `git`, `Node.js` и `ffmpeg` (одной командой в PowerShell):
-   ```powershell
-   winget install astral-sh.uv Git.Git OpenJS.NodeJS.LTS Gyan.FFmpeg
-   ```
-   *(Перезапусти терминал после установки, чтобы обновился `PATH`.)*
-2. Клонируй репозиторий и запусти установщик:
-   ```powershell
-   git clone https://github.com/ovosh2281337/cue-win.git
-   cd cue-win
-   .\setup-win.bat
-   ```
+```powershell
+git clone https://github.com/ovosh2281337/cue-win.git
+cd cue-win
+.\setup-win.bat
+```
 
 Скрипт `setup-win.ps1`:
+- обновит `PATH`, проверит `uv`, `git`, `node`, `npm` (и предупредит, если нет `nvidia-smi` / `ffmpeg`);
 - создаст Python 3.12 окружение `.venv` через `uv`;
-- установит **PyTorch с CUDA**, **GigaAM v4** и **Silero VAD v6.3 ONNX**;
+- установит **PyTorch с CUDA (`cu128`)**, **GigaAM v4** и **Silero VAD v6.3 ONNX**;
 - проверит `torch.cuda.is_available()` и заранее скачает/прогреет веса `v4_rnnt` + `vad`;
 - поставит `electron` и `@google/genai` в `app\`.
 
