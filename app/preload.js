@@ -44,6 +44,7 @@ contextBridge.exposeInMainWorld('cue', {
   audioFlushed: (id) => ipcRenderer.send('audio:flushed', id),
   setIgnoreMouse: (v) => ipcRenderer.send('mouse:ignore', v),
   dragWindow: (payload) => ipcRenderer.send('window:drag', payload),
+  resizeWindow: (payload) => ipcRenderer.send('window:resize', payload),
   clearTranscript: () => ipcRenderer.invoke('transcript:clear'),
   openPane: (url) => ipcRenderer.send('open-pane', url),
   quit: () => ipcRenderer.send('app:quit'),

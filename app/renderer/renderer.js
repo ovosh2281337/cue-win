@@ -59,6 +59,7 @@
   let latestSlotIdx = -1;
   let autoSplitActive = false;
   let autoComposerExpanded = false;
+  let normalCustomSized = false;
 
   const panelWrap = $('#panel-wrap');
   const questionTabs = $('#question-tabs');
@@ -218,6 +219,7 @@
     if (panelWrap) {
       panelWrap.classList.toggle('auto-split', autoSplitActive);
       panelWrap.classList.toggle('auto-compact', autoSplitActive && !autoComposerExpanded);
+      panelWrap.classList.toggle('custom-sized', !autoSplitActive && normalCustomSized);
     }
     if (messages) messages.classList.toggle('hidden', autoSplitActive);
     if (autoSplitGrid) autoSplitGrid.classList.toggle('hidden', !autoSplitActive);
@@ -2029,12 +2031,14 @@
     }
   });
 
-  // ---- click-through & dragging ------------------------------------------
+  // ---- click-through, dragging & edge resizing ----------------------------
   let ignoring = null;
   let dragging = false;
+  let resizing = false;
+  let activeResizeEdge = null;
   function setIgnore(v) { if (v !== ignoring) { ignoring = v; cue.setIgnoreMouse(v); } }
   document.addEventListener('mousemove', (e) => {
-    if (dragging) { setIgnore(false); return; }
+    if (dragging || resizing) { setIgnore(false); return; }
     const el = document.elementFromPoint(e.clientX, e.clientY);
     const overUI = !!(el && el.closest && el.closest('#toolbar, #panel-wrap, #transcript-sidebar, #settings-scrim'));
     setIgnore(!overUI);
@@ -2065,10 +2069,67 @@
     window.addEventListener('blur', endWindowDrag);
   }
 
+  document.querySelectorAll('.win-resize-edge').forEach((edgeEl) => {
+    const edge = edgeEl.dataset.edge || 'se';
+    edgeEl.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      resizing = true;
+      activeResizeEdge = edge;
+      setIgnore(false);
+      document.body.classList.add('is-resizing');
+      document.body.dataset.resizeEdge = edge;
+      if (panelWrap) panelWrap.classList.add('resizing');
+      if (!autoSplitActive) {
+        normalCustomSized = true;
+        syncCompactBarState();
+      }
+      edgeEl.setPointerCapture(event.pointerId);
+      cue.resizeWindow({ action: 'start', edge, x: event.screenX, y: event.screenY });
+      event.preventDefault();
+      event.stopPropagation();
+    });
+
+    edgeEl.addEventListener('pointermove', (event) => {
+      if (!resizing || activeResizeEdge !== edge) return;
+      cue.resizeWindow({ action: 'move', edge, x: event.screenX, y: event.screenY });
+    });
+
+    const endResize = () => {
+      if (!resizing || activeResizeEdge !== edge) return;
+      resizing = false;
+      activeResizeEdge = null;
+      document.body.classList.remove('is-resizing');
+      delete document.body.dataset.resizeEdge;
+      if (panelWrap) panelWrap.classList.remove('resizing');
+      cue.resizeWindow({ action: 'end' });
+    };
+    edgeEl.addEventListener('pointerup', endResize);
+    edgeEl.addEventListener('pointercancel', endResize);
+    edgeEl.addEventListener('lostpointercapture', endResize);
+    window.addEventListener('blur', endResize);
+
+    edgeEl.addEventListener('dblclick', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      resizing = false;
+      activeResizeEdge = null;
+      document.body.classList.remove('is-resizing');
+      delete document.body.dataset.resizeEdge;
+      if (panelWrap) panelWrap.classList.remove('resizing');
+      if (!autoSplitActive) {
+        normalCustomSized = false;
+        syncCompactBarState();
+      }
+      cue.resizeWindow({ action: 'reset' });
+      showToast('Размер окна сброшен', 1600);
+    });
+  });
+
   // ---- boot: auto-load GigaAM + auto-start recording ----------------------
   (async function boot() {
     settings = await cue.settingsGet();
     cheatsheetState = await cue.cheatsheetGet();
+    normalCustomSized = !!(settings && (settings.windowWidth || settings.windowHeight));
 
     applyPlatformLabels();
     updateContextBadge();

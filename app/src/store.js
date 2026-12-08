@@ -36,6 +36,10 @@ const DEFAULTS = {
   aiRules: '',
   windowX: null,
   windowY: null,
+  windowWidth: null,
+  windowHeight: null,
+  autoWindowWidth: null,
+  autoWindowHeight: null,
   models: {
     gemini: {
       fast: DEFAULT_GEMINI_MODEL,

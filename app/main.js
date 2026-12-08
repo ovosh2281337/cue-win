@@ -22,6 +22,7 @@ const WIN_SUPPORTS_CONTENT_PROTECTION = !isWindows || WIN_BUILD >= 19041;
 
 let win = null;
 let dragOrigin = null;
+let resizeOrigin = null;
 const shortcutState = { assist: false, leetcode: false, listening: false, hide: false, quit: false };
 
 // -------- runtime / capture state --------
@@ -151,6 +152,10 @@ async function startLocalGigaam(settings) {
 const WINDOW_WIDTH_NORMAL = 780;
 const WINDOW_WIDTH_AUTO_SPLIT = 1020;
 const WINDOW_HEIGHT_DEFAULT = 680;
+const MIN_WINDOW_WIDTH_NORMAL = 540;
+const MIN_WINDOW_WIDTH_AUTO_SPLIT = 720;
+const MIN_WINDOW_HEIGHT = 420;
+const VALID_RESIZE_EDGES = new Set(['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']);
 
 function isAutoSplitEnabled(settingsOrMode) {
   const mode = typeof settingsOrMode === 'string'
@@ -159,25 +164,28 @@ function isAutoSplitEnabled(settingsOrMode) {
   return mode === 'them' || mode === 'both';
 }
 
-function applyWindowLayoutForAutoMode(autoMode) {
+function resolveWindowSizeForMode(settings, workArea, split) {
+  const maxW = Math.max(MIN_WINDOW_WIDTH_NORMAL, workArea.width - 24);
+  const maxH = Math.max(MIN_WINDOW_HEIGHT, workArea.height - 24);
+  const minW = Math.min(split ? MIN_WINDOW_WIDTH_AUTO_SPLIT : MIN_WINDOW_WIDTH_NORMAL, maxW);
+  const defW = split ? WINDOW_WIDTH_AUTO_SPLIT : WINDOW_WIDTH_NORMAL;
+  const savedW = Number(split ? settings?.autoWindowWidth : settings?.windowWidth);
+  const savedH = Number(split ? settings?.autoWindowHeight : settings?.windowHeight);
+  const targetW = Number.isFinite(savedW) && savedW > 0
+    ? Math.max(minW, Math.min(Math.round(savedW), maxW))
+    : Math.min(defW, maxW);
+  const targetH = Number.isFinite(savedH) && savedH > 0
+    ? Math.max(MIN_WINDOW_HEIGHT, Math.min(Math.round(savedH), maxH))
+    : Math.min(WINDOW_HEIGHT_DEFAULT, maxH);
+  return { width: targetW, height: targetH, minW, maxW, minH: Math.min(MIN_WINDOW_HEIGHT, maxH), maxH };
+}
+
+function setWinBoundsSafely(bounds, keepResizable = false) {
   if (!win || win.isDestroyed()) return;
-  const split = isAutoSplitEnabled(autoMode);
-  const b = win.getBounds();
-  const display = screen.getDisplayMatching(b);
-  const workArea = (display && display.workArea) || screen.getPrimaryDisplay().workArea;
-  const targetW = Math.min(split ? WINDOW_WIDTH_AUTO_SPLIT : WINDOW_WIDTH_NORMAL, workArea.width - 24);
-  const targetH = Math.min(WINDOW_HEIGHT_DEFAULT, workArea.height - 24);
-  if (b.width === targetW && b.height === targetH) return;
-
-  const centerX = b.x + b.width / 2;
-  let nextX = Math.round(centerX - targetW / 2);
-  nextX = Math.max(workArea.x + 12, Math.min(nextX, workArea.x + workArea.width - targetW - 12));
-  const nextY = Math.max(workArea.y, Math.min(b.y, workArea.y + workArea.height - 40));
-
   try {
     win.setResizable(true);
-    win.setBounds({ x: nextX, y: nextY, width: targetW, height: targetH });
-    win.setResizable(false);
+    win.setBounds(bounds, false);
+    if (!keepResizable) win.setResizable(false);
   } catch (err) {
     console.log('[cue] window resize error:', err && err.message);
   }
@@ -186,12 +194,29 @@ function applyWindowLayoutForAutoMode(autoMode) {
   }
 }
 
+function applyWindowLayoutForAutoMode(autoMode) {
+  if (!win || win.isDestroyed()) return;
+  const split = isAutoSplitEnabled(autoMode);
+  const b = win.getBounds();
+  const display = screen.getDisplayMatching(b);
+  const workArea = (display && display.workArea) || screen.getPrimaryDisplay().workArea;
+  const { width: targetW, height: targetH } = resolveWindowSizeForMode(store.getSettings(), workArea, split);
+  if (b.width === targetW && b.height === targetH) return;
+
+  const centerX = b.x + b.width / 2;
+  let nextX = Math.round(centerX - targetW / 2);
+  nextX = Math.max(workArea.x + 12, Math.min(nextX, workArea.x + workArea.width - targetW - 12));
+  const nextY = Math.max(workArea.y, Math.min(b.y, workArea.y + workArea.height - 40));
+
+  setWinBoundsSafely({ x: nextX, y: nextY, width: targetW, height: targetH }, false);
+}
+
 // -------- window --------
 function createWindow() {
   const { workArea } = screen.getPrimaryDisplay();
   const savedSettings = store.getSettings();
-  const W = Math.min(isAutoSplitEnabled(savedSettings) ? WINDOW_WIDTH_AUTO_SPLIT : WINDOW_WIDTH_NORMAL, workArea.width - 24);
-  const H = Math.min(WINDOW_HEIGHT_DEFAULT, workArea.height - 24);
+  const split = isAutoSplitEnabled(savedSettings);
+  const { width: W, height: H } = resolveWindowSizeForMode(savedSettings, workArea, split);
 
   let startX = Math.round(workArea.x + (workArea.width - W) / 2);
   let startY = workArea.y + 6;
@@ -891,6 +916,80 @@ ipcMain.on('window:drag', (event, payload) => {
     win.setIgnoreMouseEvents(false);
   } else if (payload.action === 'move' && dragOrigin) {
     win.setPosition(Math.round(dragOrigin.x + payload.x - dragOrigin.mouseX), Math.round(dragOrigin.y + payload.y - dragOrigin.mouseY));
+  }
+});
+ipcMain.on('window:resize', (event, payload) => {
+  if (!win || event.sender !== win.webContents || !payload) return;
+  const split = isAutoSplitEnabled(store.getSettings());
+
+  if (payload.action === 'reset') {
+    resizeOrigin = null;
+    if (split) store.setSettings({ autoWindowWidth: null, autoWindowHeight: null });
+    else store.setSettings({ windowWidth: null, windowHeight: null });
+    applyWindowLayoutForAutoMode(split ? 'them' : 'off');
+    return;
+  }
+
+  if (payload.action === 'end') {
+    if (!resizeOrigin) return;
+    const endedSplit = resizeOrigin.split;
+    resizeOrigin = null;
+    try { win.setResizable(false); } catch (_) {}
+    if (!process.env.CUE_NO_PROTECT && WIN_SUPPORTS_CONTENT_PROTECTION) {
+      win.setContentProtection(true);
+    }
+    const b = win.getBounds();
+    const patch = endedSplit
+      ? { windowX: b.x, windowY: b.y, autoWindowWidth: b.width, autoWindowHeight: b.height }
+      : { windowX: b.x, windowY: b.y, windowWidth: b.width, windowHeight: b.height };
+    store.setSettings(patch);
+    return;
+  }
+
+  if (!Number.isFinite(payload.x) || !Number.isFinite(payload.y)) return;
+
+  if (payload.action === 'start') {
+    const edge = typeof payload.edge === 'string' && VALID_RESIZE_EDGES.has(payload.edge) ? payload.edge : 'se';
+    const bounds = win.getBounds();
+    const display = screen.getDisplayMatching(bounds);
+    const workArea = (display && display.workArea) || screen.getPrimaryDisplay().workArea;
+    const { minW, maxW, minH, maxH } = resolveWindowSizeForMode(store.getSettings(), workArea, split);
+    resizeOrigin = { edge, bounds, mouseX: payload.x, mouseY: payload.y, workArea, minW, maxW, minH, maxH, split };
+    win.setIgnoreMouseEvents(false);
+    try { win.setResizable(true); } catch (_) {}
+    return;
+  }
+
+  if (payload.action === 'move' && resizeOrigin) {
+    const { edge, bounds: orig, mouseX, mouseY, workArea, minW, maxW, minH, maxH } = resizeOrigin;
+    const dx = Math.round(payload.x - mouseX);
+    const dy = Math.round(payload.y - mouseY);
+    let x = orig.x;
+    let y = orig.y;
+    let width = orig.width;
+    let height = orig.height;
+    const right = orig.x + orig.width;
+    const bottom = orig.y + orig.height;
+
+    if (edge.includes('e')) {
+      const availW = Math.min(maxW, (workArea.x + workArea.width) - orig.x);
+      width = Math.max(minW, Math.min(orig.width + dx, Math.max(minW, availW)));
+    } else if (edge.includes('w')) {
+      const availW = Math.min(maxW, right - workArea.x);
+      width = Math.max(minW, Math.min(orig.width - dx, Math.max(minW, availW)));
+      x = right - width;
+    }
+
+    if (edge.includes('s')) {
+      const availH = Math.min(maxH, (workArea.y + workArea.height) - orig.y);
+      height = Math.max(minH, Math.min(orig.height + dy, Math.max(minH, availH)));
+    } else if (edge.includes('n')) {
+      const availH = Math.min(maxH, bottom - workArea.y);
+      height = Math.max(minH, Math.min(orig.height - dy, Math.max(minH, availH)));
+      y = bottom - height;
+    }
+
+    setWinBoundsSafely({ x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }, true);
   }
 });
 ipcMain.on('open-pane', (_e, url) => { shell.openExternal(url).catch(() => {}); });

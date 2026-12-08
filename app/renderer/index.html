@@ -41,6 +41,18 @@
     <!-- Main HUD panel -->
     <main id="panel-wrap">
       <div id="panel" class="glass no-drag">
+        <!-- Window edge/corner resize handles -->
+        <div class="win-resize-edge edge-n" data-edge="n" aria-hidden="true"></div>
+        <div class="win-resize-edge edge-s" data-edge="s" aria-hidden="true"></div>
+        <div class="win-resize-edge edge-e" data-edge="e" aria-hidden="true"></div>
+        <div class="win-resize-edge edge-w" data-edge="w" aria-hidden="true"></div>
+        <div class="win-resize-edge edge-nw" data-edge="nw" aria-hidden="true"></div>
+        <div class="win-resize-edge edge-ne" data-edge="ne" aria-hidden="true"></div>
+        <div class="win-resize-edge edge-sw" data-edge="sw" aria-hidden="true"></div>
+        <div class="win-resize-edge edge-se" data-edge="se" title="Потяни край или угол, чтобы изменить размер (двойной клик — сбросить)" aria-label="Изменить размер окна">
+          <span class="win-resize-grip" aria-hidden="true"></span>
+        </div>
+
         <div id="hud-header">
           <div id="stt-status" class="stt-status stt-loading" aria-live="polite">Загружаю GigaAM v4 CUDA…</div>
           <div class="hud-chips">
