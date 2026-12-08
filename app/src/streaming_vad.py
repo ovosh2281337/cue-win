@@ -517,6 +517,7 @@ class HybridAudio:
         self.auto_mode = auto_mode if auto_mode in ("off", "them", "both") else "off"
         if self.auto_mode != "off" and self.turn_analyzer is not None:
             self.turn_analyzer.ensure_loaded()
+        self.last_auto_other_ts: Dict[str, float] = {"you": 0.0, "them": 0.0}
         self.channels: Dict[str, HybridChannel] = {
             ch: HybridChannel(
                 channel=ch,
@@ -544,7 +545,31 @@ class HybridAudio:
         return mode
 
     def push(self, channel: str, pcm_bytes: bytes, end_ms: float) -> List[dict]:
-        return self.channels[channel].push(pcm_bytes, end_ms)
+        events = self.channels[channel].push(pcm_bytes, end_ms)
+        if not events:
+            return events
+        out: List[dict] = []
+        for ev in events:
+            if ev.get("type") == "auto_turn":
+                other_name = "you" if channel == "them" else "them"
+                other_ch = self.channels[other_name]
+                # Commit any unfinished speech on the paired channel so recent mic answers accompany speaker questions
+                if other_ch.active_samples >= MIN_SEGMENT_SAMPLES:
+                    tail_turn = other_ch._commit_active()
+                    if tail_turn and tail_turn["e2e"]:
+                        out.append({"type": "committed", "channel": other_name, "text": tail_turn["e2e"]})
+                since_ts = self.last_auto_other_ts[channel]
+                fresh_turns = [t for t in other_ch.frozen_turns if t["ts"] > since_ts and t["e2e"]]
+                ev["otherChannel"] = other_name
+                ev["otherText"] = " ".join(t["e2e"] for t in fresh_turns).strip()
+                self.last_auto_other_ts[channel] = time.monotonic()
+                other_hints: List[str] = []
+                for t in fresh_turns:
+                    other_hints.extend(extract_raw_diff_hints(t["e2e"], t["raw"]))
+                if other_hints:
+                    ev["rawHints"] = list(dict.fromkeys([*ev.get("rawHints", []), *other_hints]))[:6]
+            out.append(ev)
+        return out
 
     def recognize(self, finish_mode: str = "offline") -> dict:
         you_res = self.channels["you"].finalize_for_ctrl_enter(finish_mode)
@@ -586,6 +611,7 @@ class HybridAudio:
         }
 
     def clear(self):
+        self.last_auto_other_ts = {"you": 0.0, "them": 0.0}
         for ch in self.channels.values():
             ch.clear()
 

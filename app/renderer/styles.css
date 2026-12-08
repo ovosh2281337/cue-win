@@ -630,7 +630,8 @@ kbd {
 .card-pane {
   display: flex;
   flex-direction: column;
-}
+  flex: 0 0 auto;
+  min-width: 0;
 }
 
 #messages {

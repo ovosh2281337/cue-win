@@ -158,7 +158,7 @@
   function refreshBusyFromCards() {
     let anyManualStreaming = false;
     for (const c of cards.values()) {
-      if (c.streaming && !c.isAuto) { anyManualStreaming = true; break; }
+      if (c.streamingCount > 0 && !c.isAuto) { anyManualStreaming = true; break; }
     }
     setBusy(anyManualStreaming);
   }
@@ -167,7 +167,7 @@
     if (!card || !card.tabEl) return;
     card.tabEl.classList.toggle('active', card.cardId === activeCardId);
     card.tabEl.classList.toggle('unread', !!card.unread && card.cardId !== activeCardId);
-    card.tabEl.classList.toggle('streaming', !!card.streaming);
+    card.tabEl.classList.toggle('streaming', (card.streamingCount || 0) > 0);
     card.tabEl.setAttribute('aria-selected', String(card.cardId === activeCardId));
     if (card.titleEl) card.titleEl.textContent = card.title || 'Вопрос';
   }
@@ -179,6 +179,7 @@
     }
     activeCardId = cardId;
     const card = cards.get(cardId);
+    const wasUnread = !!card.unread;
     card.unread = false;
     for (const c of cards.values()) {
       c.paneEl.classList.toggle('hidden', c.cardId !== cardId);
@@ -187,8 +188,9 @@
     if (card.tabEl && card.tabEl.scrollIntoView) {
       card.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
-    if (card.aiEl && card.streaming) {
-      revealAnswerStart(card.aiEl);
+    const latestTurn = card.latestTurnId ? card.turns.get(card.latestTurnId) : null;
+    if (latestTurn && latestTurn.aiEl && (card.streamingCount > 0 || wasUnread)) {
+      revealAnswerStart(latestTurn.aiEl);
     } else if (card.paneEl.lastElementChild) {
       messages.scrollTop = card.lastScrollTop ?? Math.max(0, messages.scrollHeight - messages.clientHeight);
     }
@@ -220,7 +222,7 @@
     const isNew = !card;
     if (isNew) {
       while (cardOrder.length >= MAX_CARDS) {
-        const dropId = cardOrder.find((id) => id !== activeCardId && !cards.get(id)?.streaming) || cardOrder[0];
+        const dropId = cardOrder.find((id) => id !== activeCardId && !(cards.get(id)?.streamingCount > 0)) || cardOrder[0];
         if (!dropId) break;
         closeCard(dropId);
       }
@@ -279,11 +281,11 @@
         tabEl,
         titleEl,
         paneEl,
-        aiEl: null,
-        caretEl: null,
-        streaming: false,
+        turns: new Map(),
+        latestTurnId: null,
+        streamingCount: 0,
         unread: false,
-        lastScrollTop: 0,
+        lastScrollTop: null,
       };
       cards.set(cardId, card);
       cardOrder.push(cardId);
@@ -320,54 +322,70 @@
     syncTabsVisibility();
   }
 
-  function startCardAi(card, small) {
-    card.aiEl = document.createElement('div');
-    card.aiEl.className = 'ai-text' + (small ? ' small' : '');
-    card.aiEl.dataset.raw = '';
-    card.caretEl = document.createElement('span');
-    card.caretEl.className = 'ai-caret';
-    card.aiEl.appendChild(card.caretEl);
-    card.paneEl.appendChild(card.aiEl);
-    if (card.cardId === activeCardId) revealAnswerStart(card.aiEl);
+  function startCardAi(card, turnId, small) {
+    const tid = turnId || 't-default';
+    const aiEl = document.createElement('div');
+    aiEl.className = 'ai-text' + (small ? ' small' : '');
+    aiEl.dataset.raw = '';
+    const caretEl = document.createElement('span');
+    caretEl.className = 'ai-caret';
+    aiEl.appendChild(caretEl);
+    card.paneEl.appendChild(aiEl);
+    const tObj = { turnId: tid, aiEl, caretEl, finished: false };
+    card.turns.set(tid, tObj);
+    card.latestTurnId = tid;
+    if (card.cardId === activeCardId) revealAnswerStart(aiEl);
+    return tObj;
   }
 
-  function appendToken(cardId, t) {
+  function resolveTurn(card, turnId) {
+    const tid = turnId || card.latestTurnId;
+    if (tid && card.turns.has(tid)) return card.turns.get(tid);
+    return null;
+  }
+
+  function appendToken(cardId, turnId, t) {
     const id = cardId || activeCardId || cardOrder[cardOrder.length - 1] || 'q-default';
     const card = cards.get(id) || ensureCard({ cardId: id, title: 'Ответ', isAuto: false, focusPolicy: 'focus' });
-    if (!card.aiEl) startCardAi(card, false);
-    card.aiEl.dataset.raw += t;
+    const tObj = resolveTurn(card, turnId) || startCardAi(card, turnId, false);
+    const aiEl = tObj.aiEl;
+    if (!aiEl) return;
+    aiEl.dataset.raw += t;
     const span = document.createElement('span');
     span.className = 'w';
     span.textContent = t;
-    if (card.caretEl && card.caretEl.parentNode === card.aiEl) {
-      card.aiEl.insertBefore(span, card.caretEl);
+    if (tObj.caretEl && tObj.caretEl.parentNode === aiEl) {
+      aiEl.insertBefore(span, tObj.caretEl);
     } else {
-      card.aiEl.appendChild(span);
+      aiEl.appendChild(span);
     }
-    if (card.cardId === activeCardId && t && pinnedAnswerEl === card.aiEl) {
-      scheduleAnswerPin(card.aiEl, false);
+    if (card.cardId === activeCardId && t && pinnedAnswerEl === aiEl) {
+      scheduleAnswerPin(aiEl, false);
     }
   }
 
-  function finalizeCardAi(cardId) {
+  function finalizeCardAi(cardId, turnId) {
     const id = cardId || activeCardId || cardOrder[cardOrder.length - 1];
     const card = id ? cards.get(id) : null;
     if (!card) {
       refreshBusyFromCards();
       return;
     }
-    card.streaming = false;
-    if (card.aiEl) {
-      const finishedEl = card.aiEl;
-      const raw = finishedEl.dataset.raw || '';
-      finishedEl.innerHTML = renderMarkdown(raw);
-      card.aiEl = null;
-      card.caretEl = null;
-      if (card.cardId === activeCardId && pinnedAnswerEl === finishedEl && raw.trim()) {
-        flushAnswerPin(false);
-        scheduleAnswerPin(finishedEl, true);
-      } else if (pinnedAnswerEl === finishedEl) {
-        cancelAnswerPin();
+    const tObj = resolveTurn(card, turnId);
+    if (tObj && !tObj.finished) {
+      tObj.finished = true;
+      card.streamingCount = Math.max(0, (card.streamingCount || 0) - 1);
+      if (tObj.aiEl) {
+        const finishedEl = tObj.aiEl;
+        const raw = finishedEl.dataset.raw || '';
+        finishedEl.innerHTML = renderMarkdown(raw);
+        tObj.caretEl = null;
+        if (card.cardId === activeCardId && pinnedAnswerEl === finishedEl && raw.trim()) {
+          flushAnswerPin(false);
+          scheduleAnswerPin(finishedEl, true);
+        } else if (pinnedAnswerEl === finishedEl) {
+          cancelAnswerPin();
+        }
       }
     }
     updateCardTabVisual(card);
@@ -1159,8 +1177,9 @@
     if (channel === 'you' || channel === 'them') updateTranscriptInterim(channel, clean);
   });
 
-  cue.on('llm:start', ({ cardId, title, userBubble, small, source, isAuto, focusPolicy }) => {
+  cue.on('llm:start', ({ cardId, turnId, title, userBubble, small, source, isAuto, focusPolicy }) => {
     const id = cardId || `q-${cardOrder.length + 1}`;
+    const tid = turnId || `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const card = ensureCard({ cardId: id, title, isAuto: !!isAuto, focusPolicy: focusPolicy || 'focus' });
 
     const groups = card.paneEl.querySelectorAll('.response-group');
@@ -1180,30 +1199,33 @@
       group.appendChild(b);
     }
 
-    card.aiEl = document.createElement('div');
-    card.aiEl.className = 'ai-text' + (small ? ' small' : '');
-    card.aiEl.dataset.raw = '';
-    card.caretEl = document.createElement('span');
-    card.caretEl.className = 'ai-caret';
-    card.aiEl.appendChild(card.caretEl);
-    group.appendChild(card.aiEl);
+    const aiEl = document.createElement('div');
+    aiEl.className = 'ai-text' + (small ? ' small' : '');
+    aiEl.dataset.raw = '';
+    const caretEl = document.createElement('span');
+    caretEl.className = 'ai-caret';
+    aiEl.appendChild(caretEl);
+    group.appendChild(aiEl);
     card.paneEl.appendChild(group);
 
-    card.streaming = true;
+    card.turns.set(tid, { turnId: tid, aiEl, caretEl, finished: false });
+    card.latestTurnId = tid;
+    card.streamingCount = (card.streamingCount || 0) + 1;
     if (card.cardId !== activeCardId) card.unread = true;
     updateCardTabVisual(card);
-    if (card.cardId === activeCardId) revealAnswerStart(card.aiEl);
+    if (card.cardId === activeCardId) revealAnswerStart(aiEl);
     refreshBusyFromCards();
   });
 
-  cue.on('llm:token', ({ cardId, text }) => appendToken(cardId, text));
-  cue.on('llm:done', ({ cardId } = {}) => finalizeCardAi(cardId));
-  cue.on('llm:error', ({ cardId, message }) => {
+  cue.on('llm:token', ({ cardId, turnId, text }) => appendToken(cardId, turnId, text));
+  cue.on('llm:done', ({ cardId, turnId } = {}) => finalizeCardAi(cardId, turnId));
+  cue.on('llm:error', ({ cardId, turnId, message }) => {
     const id = cardId || activeCardId || cardOrder[cardOrder.length - 1] || 'q-err';
     const card = cards.get(id) || ensureCard({ cardId: id, title: 'Ошибка', isAuto: false, focusPolicy: 'focus' });
-    if (!card.aiEl) startCardAi(card, true);
-    card.aiEl.dataset.raw = 'Ошибка: ' + message;
-    finalizeCardAi(card.cardId);
+    const tObj = resolveTurn(card, turnId) || startCardAi(card, turnId, true);
+    if (!card.turns.has(tObj.turnId)) card.turns.set(tObj.turnId, tObj);
+    if (tObj.aiEl) tObj.aiEl.dataset.raw = 'Ошибка: ' + message;
+    finalizeCardAi(card.cardId, tObj.turnId);
     showStatus(message);
   });
 

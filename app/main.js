@@ -41,6 +41,7 @@ let desiredCaptureState = false;
 let captureTransition = Promise.resolve(false);
 let autoCaptureTriggered = false;
 let nextCardSeq = 1;
+let nextTurnSeq = 1;
 let lastAutoCardId = null;
 let autoTurnChain = Promise.resolve();
 const cardContexts = new Map();
@@ -362,17 +363,21 @@ async function streamQuestionCard({
       cardId,
       title: title || 'Вопрос',
       lastUserText: lastRawUserText,
+      lastAssistantText: '',
       turns: [],
       updatedAt: Date.now(),
     };
     cardContexts.set(cardId, cardCtx);
     trimCardContexts();
-  } else if (lastRawUserText) {
-    cardCtx.lastUserText = lastRawUserText;
+  } else {
+    cardCtx.updatedAt = Date.now();
+    if (lastRawUserText) cardCtx.lastUserText = lastRawUserText;
   }
 
+  const turnId = `t-${nextTurnSeq++}`;
   send('llm:start', {
     cardId,
+    turnId,
     title: cardCtx.title,
     userBubble,
     small: !!small,
@@ -385,6 +390,7 @@ async function streamQuestionCard({
   if (!llm.ready) {
     send('llm:error', {
       cardId,
+      turnId,
       message: llm.configurationError || 'Добавь Gemini API Key в Настройках (Ctrl+,).',
     });
     return;
@@ -447,7 +453,7 @@ async function streamQuestionCard({
               send('status', { message: formatStatusSummary(statusPrefix, { ttftMs, attemptId }) });
             }
             rearm();
-            send('llm:token', { cardId, text: t });
+            send('llm:token', { cardId, turnId, text: t });
           }
         },
       }).then((resultText) => {
@@ -506,7 +512,7 @@ async function streamQuestionCard({
                   });
                 }
                 rearm();
-                send('llm:token', { cardId, text: t });
+                send('llm:token', { cardId, turnId, text: t });
               },
             }),
             stalled,
@@ -521,6 +527,7 @@ async function streamQuestionCard({
 
     if (answer) {
       cardCtx.updatedAt = Date.now();
+      cardCtx.lastAssistantText = String(answer).trim().slice(-280);
       cardCtx.turns.push({ role: 'user', text: built }, { role: 'assistant', text: answer });
       if (cardCtx.turns.length > MAX_RECENT_AUDIO_TURNS) {
         cardCtx.turns.splice(0, cardCtx.turns.length - MAX_RECENT_AUDIO_TURNS);
@@ -532,9 +539,9 @@ async function streamQuestionCard({
         }
       }
     }
-    send('llm:done', { cardId });
+    send('llm:done', { cardId, turnId });
   } catch (e) {
-    send('llm:error', { cardId, message: e && e.message ? e.message : String(e) });
+    send('llm:error', { cardId, turnId, message: e && e.message ? e.message : String(e) });
   } finally {
     streamSettled = true;
     clearTimeout(watchdog);
@@ -564,9 +571,13 @@ async function handleAutoTurn(ev) {
   const hasFreshTopic = !!(
     recentAutoCtx && (Date.now() - recentAutoCtx.updatedAt) <= AUTO_FOLLOWUP_WINDOW_MS
   );
-  const activeTopic = hasFreshTopic
-    ? `${recentAutoCtx.title}${recentAutoCtx.lastUserText ? ' — ' + recentAutoCtx.lastUserText : ''}`
-    : '';
+  const topicParts = [];
+  if (hasFreshTopic) {
+    topicParts.push(`Тема: ${recentAutoCtx.title}`);
+    if (recentAutoCtx.lastUserText) topicParts.push(`Вопрос/реплика: ${recentAutoCtx.lastUserText.slice(-240)}`);
+    if (recentAutoCtx.lastAssistantText) topicParts.push(`Подсказка: ${recentAutoCtx.lastAssistantText}`);
+  }
+  const activeTopic = topicParts.join(' | ');
 
   const stProbPct = Math.round((ev.smartTurnProb || 0) * 100);
   send('status', { message: `Smart Turn (${ev.smartTurnMs || 0} мс, ${stProbPct}%) · Decisions…` });
@@ -606,15 +617,19 @@ async function handleAutoTurn(ev) {
   const hints = Array.isArray(ev.rawHints) && ev.rawHints.length
     ? `\n\nАкустические варианты английских терминов: ${ev.rawHints.join(', ')}`
     : '';
+  const otherText = (ev && ev.otherText ? String(ev.otherText) : '').trim();
   const channelHeader = ev.channel === 'you' ? 'Я (микрофон)' : 'Собеседник (наушники)';
-  const userText = ev.channel === 'you'
-    ? `Я (микрофон):\n${text}\n\nСобеседник (наушники):\n(тишина)${hints}`
-    : `Я (микрофон):\n(тишина)\n\nСобеседник (наушники):\n${text}${hints}`;
+  const yourPart = ev.channel === 'you' ? text : (otherText || '(тишина)');
+  const themPart = ev.channel === 'them' ? text : (otherText || '(тишина)');
+  const userText = `Я (микрофон):\n${yourPart}\n\nСобеседник (наушники):\n${themPart}${hints}`;
 
   const mode = imageDataUrl ? 'leetcode' : 'recentAudio';
   const def = MODES[mode];
   const built = def.build({ transcript, userText });
-  const userBubble = imageDataUrl ? `Авто (экран + звук · ${channelHeader}):\n${text}` : `${channelHeader}:\n${text}`;
+  const bothPresent = yourPart !== '(тишина)' && themPart !== '(тишина)';
+  const userBubble = bothPresent
+    ? `${imageDataUrl ? 'Авто (экран + звук):\n' : ''}Я:\n${yourPart}\n\nСобеседник:\n${themPart}`
+    : `${imageDataUrl ? 'Авто (экран + звук · ' + channelHeader + ')' : channelHeader}:\n${text}`;
   const statusPrefix = `Smart Turn ${ev.smartTurnMs || 0} мс · GigaAM ${ev.asrMs || 0} мс · Decisions ${decision.ms} мс`;
 
   send('status', { message: `${statusPrefix} · жду Gemini…` });
@@ -717,6 +732,7 @@ async function runFeature(mode, userText, options = {}) {
       : '';
 
     if (isManualAudio) state.busy = false;
+    if (mode !== 'recap') lastAutoCardId = cardId;
     await streamQuestionCard({
       cardId,
       title,

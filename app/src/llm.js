@@ -213,7 +213,7 @@ async function decideAutoTurn({
     questions.is_followup = {
       type: 'noul',
       instructions:
-        'Is this latest utterance a direct follow-up, hint, or narrowing clarification on the active question topic above (rather than a separate new question)?',
+        'Answer YES ONLY if this latest utterance directly clarifies, narrows, or asks a follow-up question on the exact same technical topic shown above (e.g. "а какие минусы?", "а почему так?", "как это работает внутри?"). Answer NO if it asks a new independent question or switches to another topic.',
     };
   }
 
@@ -256,7 +256,7 @@ async function decideAutoTurn({
       return {
         skipped: false,
         needsAnswer: probAnswer >= 0.55,
-        isFollowup: !!activeTopic && probFollowup >= 0.60,
+        isFollowup: !!activeTopic && probFollowup >= 0.65,
         needsScreen: probScreen >= 0.65,
         scores: {
           needsAnswer: probAnswer,
