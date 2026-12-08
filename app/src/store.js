@@ -21,7 +21,7 @@ const DEFAULTS = {
     mode: 'hybrid',
     ctrlEnterFinish: 'offline',
     livePreview: false,
-    polishPauseMs: 700,
+    polishPauseMs: 400,
     commitSilenceMs: 3000,
     softMaxUtteranceSec: 16.0,
     maxUtteranceSec: 23.5,
@@ -92,6 +92,9 @@ function load() {
   }
   data.sttProvider = 'gigaam';
   if (!data.localGigaam) data.localGigaam = {};
+  if (!Number.isFinite(Number(data.localGigaam.polishPauseMs)) || Number(data.localGigaam.polishPauseMs) >= 700) {
+    data.localGigaam.polishPauseMs = 400;
+  }
   if (!['off', 'them', 'both'].includes(data.localGigaam.autoMode)) {
     data.localGigaam.autoMode = 'off';
   }

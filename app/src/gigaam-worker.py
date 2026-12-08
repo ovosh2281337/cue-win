@@ -18,6 +18,8 @@ from smart_turn import SmartTurnAnalyzer
 from streaming_vad import HybridAudio, MAX_SAMPLES, RATE
 
 VALID_MODELS = ("v4_rnnt", "v4_ctc", "v3_e2e_rnnt")
+PREWARM_BUCKETS_B1_SEC = (2, 4, 6, 8, 12, 16, 20, 24)
+PREWARM_BUCKETS_B2_SEC = (4, 8, 12, 24)
 
 
 def send(kind: str, **values):
@@ -85,13 +87,44 @@ def main():
 
     with contextlib.redirect_stdout(sys.stderr):
         model = gigaam.load_model(model_name, fp16_encoder=True, use_flash=False, device="cuda")
-        wav_warm = torch.zeros(1, RATE, device="cuda", dtype=torch.float32)
-        len_warm = torch.tensor([RATE], device="cuda", dtype=torch.long)
+        has_e2e_head = (
+            hasattr(model, "heads")
+            and hasattr(model, "decodings")
+            and hasattr(model, "_decode_head")
+            and "e2e" in model.heads
+            and "e2e" in model.decodings
+        )
+
+        def run_decode_only(encoded, encoded_lengths, wav_lengths):
+            if has_e2e_head:
+                e2e_decoded = model._decode_head(
+                    model.heads["e2e"],
+                    model.decodings["e2e"],
+                    encoded,
+                    encoded_lengths,
+                    wav_lengths,
+                    False,
+                )
+                return {"e2e": e2e_decoded}
+            return model._decode(encoded, encoded_lengths, wav_lengths, False)
+
+        if hasattr(model.encoder, "dual_mode") and model.encoder.dual_mode:
+            model.encoder.chunk_size = -1
+
         with torch.inference_mode():
-            if hasattr(model.encoder, "dual_mode") and model.encoder.dual_mode:
-                model.encoder.chunk_size = -1
-            enc, enc_len = model(wav_warm, len_warm)
-            _ = model._decode(enc, enc_len, len_warm, False)
+            # Prewarm common duration buckets for batch=1 and batch=2 so live utterances never hit cold CUDA/cuDNN kernel spikes.
+            for bs in PREWARM_BUCKETS_B1_SEC:
+                n = int(bs * RATE)
+                pw = torch.zeros(1, n, device="cuda", dtype=torch.float32)
+                pl = torch.tensor([n], device="cuda", dtype=torch.long)
+                enc, enc_len = model(pw, pl)
+                _ = run_decode_only(enc, enc_len, pl)
+            for bs in PREWARM_BUCKETS_B2_SEC:
+                n = int(bs * RATE)
+                pw2 = torch.zeros(2, n, device="cuda", dtype=torch.float32)
+                pl2 = torch.tensor([n, n], device="cuda", dtype=torch.long)
+                enc2, enc_len2 = model(pw2, pl2)
+                _ = run_decode_only(enc2, enc_len2, pl2)
             if enable_stream:
                 warm_stream = _StreamRunner(model, future_context_ms=320)
                 _ = warm_stream.feed(torch.zeros(int(RATE * 0.32)))
@@ -101,53 +134,80 @@ def main():
     timings: dict = {}
 
     @torch.inference_mode()
-    def decode_segment(samples: torch.Tensor) -> dict:
-        samples = samples.reshape(-1)
-        if samples.numel() > MAX_SAMPLES:
-            samples = samples[-MAX_SAMPLES:]
-        if samples.numel() < 640:
-            return {"e2e": "", "raw": "", "ms": 0.0}
+    def decode_batch(samples_list: list[torch.Tensor]) -> list[dict]:
+        if not samples_list:
+            return []
+
+        norm_list = []
+        valid_indices = []
+        max_real_len = 0
+        for idx, samples in enumerate(samples_list):
+            s = samples.reshape(-1)
+            if s.numel() > MAX_SAMPLES:
+                s = s[-MAX_SAMPLES:]
+            norm_list.append(s)
+            if s.numel() >= 640:
+                valid_indices.append(idx)
+                if s.numel() > max_real_len:
+                    max_real_len = s.numel()
+
+        if not valid_indices:
+            return [{"e2e": "", "raw": "", "ms": 0.0} for _ in samples_list]
 
         if hasattr(model.encoder, "dual_mode") and model.encoder.dual_mode:
             model.encoder.chunk_size = -1
 
         started = time.perf_counter()
-        wav = samples.to(device=model._device, dtype=torch.float32).unsqueeze(0)
-        lengths = torch.tensor([wav.shape[-1]], dtype=torch.long, device=model._device)
-        torch.cuda.synchronize()
-        transfer_ms = (time.perf_counter() - started) * 1000.0
+        b_list = [norm_list[i] for i in valid_indices]
+        b_size = len(b_list)
+        buckets = PREWARM_BUCKETS_B2_SEC if b_size == 2 else PREWARM_BUCKETS_B1_SEC
+        target_sec = next((bs for bs in buckets if int(bs * RATE) >= max_real_len), buckets[-1])
+        bucket_samples = max(max_real_len, int(target_sec * RATE))
+
+        wav = torch.zeros(b_size, bucket_samples, device=model._device, dtype=torch.float32)
+        real_lens = []
+        for row_idx, s in enumerate(b_list):
+            n = s.numel()
+            wav[row_idx, :n] = s.to(device=model._device, dtype=torch.float32)
+            real_lens.append(n)
+        lengths = torch.tensor(real_lens, dtype=torch.long, device=model._device)
 
         t_enc = time.perf_counter()
         encoded, encoded_lengths = model(wav, lengths)
+        decoded = run_decode_only(encoded, encoded_lengths, lengths)
         torch.cuda.synchronize()
-        encoder_ms = (time.perf_counter() - t_enc) * 1000.0
+        total_ms = (time.perf_counter() - t_enc) * 1000.0
 
-        t_dec = time.perf_counter()
-        decoded = model._decode(encoded, encoded_lengths, lengths, False)
-        torch.cuda.synchronize()
-        decoder_ms = (time.perf_counter() - t_dec) * 1000.0
+        timings["transferMs"] = round(timings.get("transferMs", 0.0) + max(0.0, (t_enc - started) * 1000.0), 2)
+        timings["encoderMs"] = round(timings.get("encoderMs", 0.0) + total_ms, 2)
+        timings["decoderMs"] = round(timings.get("decoderMs", 0.0), 2)
 
-        timings["transferMs"] = round(timings.get("transferMs", 0.0) + transfer_ms, 2)
-        timings["encoderMs"] = round(timings.get("encoderMs", 0.0) + encoder_ms, 2)
-        timings["decoderMs"] = round(timings.get("decoderMs", 0.0) + decoder_ms, 2)
+        results = [{"e2e": "", "raw": "", "ms": 0.0} for _ in samples_list]
+        per_item_ms = round(total_ms / max(1, b_size), 2)
+        for row_idx, orig_idx in enumerate(valid_indices):
+            if isinstance(decoded, dict):
+                e2e_text, _ = decoded["e2e"][row_idx]
+                raw_entry = decoded.get("raw")
+                raw_text = raw_entry[row_idx][0] if raw_entry else ""
+            else:
+                e2e_text, _ = decoded[row_idx]
+                raw_text = ""
+            results[orig_idx] = {
+                "e2e": e2e_text.strip(),
+                "raw": raw_text.strip(),
+                "ms": per_item_ms,
+            }
+        return results
 
-        if isinstance(decoded, dict):
-            e2e_text, _ = decoded["e2e"][0]
-            raw_text, _ = decoded["raw"][0]
-        else:
-            e2e_text, _ = decoded[0]
-            raw_text = ""
-
-        return {
-            "e2e": e2e_text.strip(),
-            "raw": raw_text.strip(),
-            "ms": round(transfer_ms + encoder_ms + decoder_ms, 2),
-        }
+    @torch.inference_mode()
+    def decode_segment(samples: torch.Tensor) -> dict:
+        return decode_batch([samples])[0]
 
     with contextlib.redirect_stdout(sys.stderr):
         smart_turn = SmartTurnAnalyzer(intra_threads=4)
         audio = HybridAudio(
             decode_fn=decode_segment,
+            decode_batch_fn=decode_batch,
             stream_factory=(lambda: _StreamRunner(model, 320)) if enable_stream else None,
             polish_pause_ms=polish_pause_ms,
             commit_silence_ms=commit_silence_ms,

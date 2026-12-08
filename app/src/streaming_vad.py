@@ -20,7 +20,8 @@ RATE = 16000
 FRAME = 512  # 32 ms at 16 kHz (matches Cue AudioWorklet + Silero 16k frame)
 MAX_SAMPLES = int(24.5 * RATE)
 MIN_SEGMENT_SAMPLES = int(0.18 * RATE)
-MIN_REPOLISH_NEW_SAMPLES = int(0.25 * RATE)
+MIN_SPEECH_SAMPLES = int(0.20 * RATE)
+MIN_REPOLISH_NEW_SAMPLES = int(0.35 * RATE)
 MAX_FROZEN_AGE_S = 90.0
 MAX_FROZEN_SPEECH_S = 150.0
 RAW_HINT_STOPWORDS = frozenset({"mm", "hm", "hmm", "uh", "ah", "eh", "ok", "okay", "control"})
@@ -101,7 +102,7 @@ class HybridChannel:
         vad: SileroVADChannel,
         decode_fn: Callable[[torch.Tensor], dict],
         stream_factory: Optional[Callable[[], object]] = None,
-        polish_pause_ms: int = 700,
+        polish_pause_ms: int = 400,
         commit_silence_ms: int = 3000,
         soft_max_utterance_s: float = 16.0,
         max_utterance_s: float = 23.5,
@@ -167,15 +168,24 @@ class HybridChannel:
                 break
             self.frozen_turns.pop(0)
 
-    def _polish_active(self) -> float:
-        if not self.active_frames or self.active_samples < MIN_SEGMENT_SAMPLES:
-            return 0.0
+    def has_unpolished_speech(self) -> bool:
+        return (
+            self.needs_polish
+            and self.active_samples >= MIN_SEGMENT_SAMPLES
+            and self.speech_samples >= MIN_SPEECH_SAMPLES
+        )
+
+    def get_active_wav(self) -> Optional[torch.Tensor]:
+        if not self.active_frames or self.active_samples < MIN_SEGMENT_SAMPLES or self.speech_samples < MIN_SPEECH_SAMPLES:
+            return None
         wav = torch.cat(self.active_frames)
         if wav.numel() < MIN_SEGMENT_SAMPLES:
-            return 0.0
+            return None
         if wav.numel() > MAX_SAMPLES:
             wav = wav[-MAX_SAMPLES:]
-        res = self.decode_fn(wav)
+        return wav
+
+    def apply_polish_result(self, res: dict) -> float:
         ms = round(float(res.get("ms", 0.0)), 2)
         self.polished_e2e = res["e2e"]
         self.polished_raw = res["raw"]
@@ -191,8 +201,15 @@ class HybridChannel:
             self.stream.reset()
         return ms
 
+    def _polish_active(self) -> float:
+        wav = self.get_active_wav()
+        if wav is None:
+            return 0.0
+        res = self.decode_fn(wav)
+        return self.apply_polish_result(res)
+
     def _commit_active(self) -> Optional[dict]:
-        if self.needs_polish and self.active_samples >= MIN_SEGMENT_SAMPLES:
+        if self.has_unpolished_speech():
             self._polish_active()
         e2e = self.polished_e2e.strip()
         raw = self.polished_raw.strip()
@@ -305,39 +322,14 @@ class HybridChannel:
                     wav_np = torch.cat(self.active_frames).detach().cpu().numpy()
                     st_res = self.turn_analyzer.predict(wav_np)
                     if st_res["complete"] or self.silence_ms >= self.auto_fallback_silence_ms:
-                        if self.needs_polish and self.active_samples >= MIN_SEGMENT_SAMPLES:
-                            self._polish_active()
-                        cur_e2e = self.polished_e2e.strip()
-                        cur_raw = self.polished_raw.strip()
-                        prefix = (
-                            self.pending_auto_prefix
-                            if (self.pending_auto_prefix and (time.monotonic() - self.pending_auto_prefix_ts) <= 35.0)
-                            else ""
+                        events_out.append(
+                            {
+                                "type": "_auto_turn_ready",
+                                "channel": self.channel,
+                                "smartTurnProb": st_res["probability"],
+                                "smartTurnMs": st_res["ms"],
+                            }
                         )
-                        full_e2e = " ".join(x for x in (prefix, cur_e2e) if x).strip()
-                        self.pending_auto_prefix = ""
-                        self.pending_auto_prefix_ts = 0.0
-                        hints = extract_raw_diff_hints(full_e2e, cur_raw)
-                        asr_ms = round(float(self.last_polish_ms), 2)
-                        audio_s = round(self.active_samples / RATE, 3)
-                        turn = self._commit_active()
-                        if turn and turn["e2e"]:
-                            events_out.append(
-                                {"type": "committed", "channel": self.channel, "text": turn["e2e"]}
-                            )
-                        if full_e2e:
-                            events_out.append(
-                                {
-                                    "type": "auto_turn",
-                                    "channel": self.channel,
-                                    "text": full_e2e,
-                                    "rawHints": hints,
-                                    "smartTurnProb": st_res["probability"],
-                                    "smartTurnMs": st_res["ms"],
-                                    "asrMs": asr_ms,
-                                    "audioSeconds": audio_s,
-                                }
-                            )
                         continue
 
             if self.stream is not None and self.packet_samples >= self._packet_target():
@@ -359,8 +351,7 @@ class HybridChannel:
 
             # Background Offline polish during natural pauses >= polish_pause_ms
             if (
-                self.active_samples >= MIN_SEGMENT_SAMPLES
-                and self.needs_polish
+                self.has_unpolished_speech()
                 and self.silence_ms >= self.polish_pause_ms
                 and self.new_speech_since_polish >= MIN_REPOLISH_NEW_SAMPLES
             ):
@@ -407,7 +398,7 @@ class HybridChannel:
         t0 = time.perf_counter()
         active_polished_now = False
         newly_committed = ""
-        if self.active_samples >= MIN_SEGMENT_SAMPLES:
+        if self.active_samples >= MIN_SEGMENT_SAMPLES and self.speech_samples >= MIN_SPEECH_SAMPLES:
             if self.needs_polish:
                 active_polished_now = True
                 if finish_mode == "fast" and self.stream is not None:
@@ -438,6 +429,7 @@ class HybridChannel:
             # Too short to decode (<0.18s) — clear active tail without dropping frozen_turns
             self.active_frames.clear()
             self.active_samples = 0
+            self.speech_samples = 0
             self.packet_buf.clear()
             self.packet_samples = 0
             self.silence_ms = 0.0
@@ -504,8 +496,9 @@ class HybridAudio:
     def __init__(
         self,
         decode_fn: Callable[[torch.Tensor], dict],
+        decode_batch_fn: Optional[Callable[[List[torch.Tensor]], List[dict]]] = None,
         stream_factory: Optional[Callable[[], object]] = None,
-        polish_pause_ms: int = 700,
+        polish_pause_ms: int = 400,
         commit_silence_ms: int = 3000,
         soft_max_utterance_s: float = 16.0,
         max_utterance_s: float = 23.5,
@@ -513,6 +506,7 @@ class HybridAudio:
         turn_analyzer: Optional[object] = None,
         auto_mode: str = "off",
     ):
+        self.decode_batch_fn = decode_batch_fn
         self.turn_analyzer = turn_analyzer
         self.auto_mode = auto_mode if auto_mode in ("off", "them", "both") else "off"
         if self.auto_mode != "off" and self.turn_analyzer is not None:
@@ -544,34 +538,101 @@ class HybridAudio:
         self.channels["you"].auto_enabled = mode == "both"
         return mode
 
+    def _batch_polish(self, channels: List[HybridChannel]) -> set[str]:
+        pending: List[tuple[HybridChannel, torch.Tensor]] = []
+        for ch in channels:
+            if ch.has_unpolished_speech():
+                wav = ch.get_active_wav()
+                if wav is not None:
+                    pending.append((ch, wav))
+        if not pending:
+            return set()
+        if len(pending) >= 2 and self.decode_batch_fn is not None:
+            results = self.decode_batch_fn([wav for _, wav in pending])
+            for (ch, _), res in zip(pending, results):
+                ch.apply_polish_result(res)
+            return {ch.channel for ch, _ in pending}
+        polished = set()
+        for ch, _ in pending:
+            if ch._polish_active() > 0:
+                polished.add(ch.channel)
+        return polished
+
     def push(self, channel: str, pcm_bytes: bytes, end_ms: float) -> List[dict]:
         events = self.channels[channel].push(pcm_bytes, end_ms)
         if not events:
             return events
         out: List[dict] = []
+        ch = self.channels[channel]
         for ev in events:
-            if ev.get("type") == "auto_turn":
+            if ev.get("type") == "_auto_turn_ready":
                 other_name = "you" if channel == "them" else "them"
                 other_ch = self.channels[other_name]
-                # Commit any unfinished speech on the paired channel so recent mic answers accompany speaker questions
-                if other_ch.active_samples >= MIN_SEGMENT_SAMPLES:
+
+                # Batch-decode both channels in a single GPU pass if both have unpolished speech
+                self._batch_polish([ch, other_ch])
+
+                cur_e2e = ch.polished_e2e.strip()
+                cur_raw = ch.polished_raw.strip()
+                prefix = (
+                    ch.pending_auto_prefix
+                    if (ch.pending_auto_prefix and (time.monotonic() - ch.pending_auto_prefix_ts) <= 35.0)
+                    else ""
+                )
+                full_e2e = " ".join(x for x in (prefix, cur_e2e) if x).strip()
+                ch.pending_auto_prefix = ""
+                ch.pending_auto_prefix_ts = 0.0
+                hints = extract_raw_diff_hints(full_e2e, cur_raw)
+                asr_ms = round(float(ch.last_polish_ms), 2)
+                audio_s = round(ch.active_samples / RATE, 3)
+
+                turn = ch._commit_active()
+                if turn and turn["e2e"]:
+                    out.append({"type": "committed", "channel": channel, "text": turn["e2e"]})
+
+                # Commit real unfinished speech on paired channel (or drop keyboard/noise blip)
+                if other_ch.active_samples >= MIN_SEGMENT_SAMPLES and other_ch.speech_samples >= MIN_SPEECH_SAMPLES:
                     tail_turn = other_ch._commit_active()
                     if tail_turn and tail_turn["e2e"]:
                         out.append({"type": "committed", "channel": other_name, "text": tail_turn["e2e"]})
-                since_ts = self.last_auto_other_ts[channel]
-                fresh_turns = [t for t in other_ch.frozen_turns if t["ts"] > since_ts and t["e2e"]]
-                ev["otherChannel"] = other_name
-                ev["otherText"] = " ".join(t["e2e"] for t in fresh_turns).strip()
-                self.last_auto_other_ts[channel] = time.monotonic()
-                other_hints: List[str] = []
-                for t in fresh_turns:
-                    other_hints.extend(extract_raw_diff_hints(t["e2e"], t["raw"]))
-                if other_hints:
-                    ev["rawHints"] = list(dict.fromkeys([*ev.get("rawHints", []), *other_hints]))[:6]
+                elif other_ch.active_samples > 0:
+                    other_ch.active_frames.clear()
+                    other_ch.active_samples = 0
+                    other_ch.speech_samples = 0
+                    other_ch.needs_polish = False
+                    other_ch.new_speech_since_polish = 0
+
+                if full_e2e:
+                    since_ts = self.last_auto_other_ts[channel]
+                    fresh_turns = [t for t in other_ch.frozen_turns if t["ts"] > since_ts and t["e2e"]]
+                    other_text = " ".join(t["e2e"] for t in fresh_turns).strip()
+                    self.last_auto_other_ts[channel] = time.monotonic()
+                    other_hints: List[str] = []
+                    for t in fresh_turns:
+                        other_hints.extend(extract_raw_diff_hints(t["e2e"], t["raw"]))
+                    merged_hints = list(dict.fromkeys([*hints, *other_hints]))[:6]
+                    out.append(
+                        {
+                            "type": "auto_turn",
+                            "channel": channel,
+                            "text": full_e2e,
+                            "rawHints": merged_hints,
+                            "otherChannel": other_name,
+                            "otherText": other_text,
+                            "smartTurnProb": ev["smartTurnProb"],
+                            "smartTurnMs": ev["smartTurnMs"],
+                            "asrMs": asr_ms,
+                            "audioSeconds": audio_s,
+                        }
+                    )
+                continue
             out.append(ev)
         return out
 
     def recognize(self, finish_mode: str = "offline") -> dict:
+        batched = set()
+        if finish_mode != "fast":
+            batched = self._batch_polish([self.channels["you"], self.channels["them"]])
         you_res = self.channels["you"].finalize_for_ctrl_enter(finish_mode)
         them_res = self.channels["them"].finalize_for_ctrl_enter(finish_mode)
 
@@ -589,7 +650,7 @@ class HybridAudio:
 
         you_s = you_res["audioSeconds"]
         them_s = them_res["audioSeconds"]
-        active_now = bool(you_res["activePolishedNow"] or them_res["activePolishedNow"])
+        active_now = bool(batched or you_res["activePolishedNow"] or them_res["activePolishedNow"])
         polish_total = round(
             self.channels["you"].polish_ms_total + self.channels["them"].polish_ms_total, 2
         )
