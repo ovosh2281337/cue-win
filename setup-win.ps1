@@ -1,9 +1,13 @@
 ﻿$ErrorActionPreference = 'Stop'
 
+# Refresh PATH from Windows Registry so tools just installed via winget are found immediately
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
+
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppDir = Join-Path $RootDir 'app'
 $VenvDir = Join-Path $RootDir '.venv'
 $VenvPy = Join-Path $VenvDir 'Scripts\python.exe'
+$TorchIndex = 'https://download.pytorch.org/whl/cu128'
 
 Write-Host '=== Cue Windows (NVIDIA CUDA + Gemini 3.5 Flash-Lite) Setup ===' -ForegroundColor Cyan
 
@@ -19,7 +23,7 @@ foreach ($cmd in @('uv', 'git', 'node', 'npm')) {
 }
 if ($Missing.Count -gt 0) {
   Write-Host ("Не найдены обязательные утилиты: " + ($Missing -join ', ')) -ForegroundColor Red
-  Write-Host 'Установи их (через winget или официальные установщики) и повтори запуск:'
+  Write-Host 'Установи их и повтори запуск:'
   Write-Host '  winget install astral-sh.uv Git.Git OpenJS.NodeJS.LTS Gyan.FFmpeg'
   exit 1
 }
@@ -32,12 +36,23 @@ Write-Host '[1/5] Создание Python 3.12 окружения (.venv)...'
 & uv venv --python 3.12 --clear $VenvDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host '[2/5] Установка PyTorch CUDA (cu128) + GigaAM v4 + Silero VAD 6.3...'
-& uv pip install --python $VenvPy --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
+Write-Host '[2/5] Установка PyTorch CUDA + GigaAM v4 + Silero VAD 6.3...'
+& uv pip install --python $VenvPy --index-url $TorchIndex torch torchaudio
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& uv pip install --python $VenvPy -r (Join-Path $RootDir 'requirements-win.txt')
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# Pin installed CUDA torch/torchaudio inline without -c path args (safe with spaces in paths)
+$Pinned = @(& $VenvPy -c "import torch, torchaudio; print('torch==' + torch.__version__); print('torchaudio==' + torchaudio.__version__)" | Where-Object { $_ -match '^torch' })
+if ($LASTEXITCODE -ne 0 -or $Pinned.Count -lt 2) {
+  throw 'Не удалось определить версию установленного PyTorch CUDA.'
+}
+
+Push-Location $RootDir
+try {
+  & uv pip install --python $VenvPy --extra-index-url $TorchIndex --index-strategy unsafe-best-match @Pinned -r '.\requirements-win.txt'
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+  Pop-Location
+}
 
 Write-Host '[3/5] Проверка CUDA и скачивание/прогрев весов GigaAM v4 + Silero VAD...'
 @'
